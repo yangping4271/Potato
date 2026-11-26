@@ -1,0 +1,12 @@
+build/
+DerivedData/
+.DS_Store
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+xcuserdata/
+.build/
+.agent-out/
+# 由 xcodegen 从 project.yml 生成
+*.xcodeproj/
+.claude/
+.internal/
