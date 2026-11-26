@@ -10,3 +10,4 @@ xcuserdata/
 *.xcodeproj/
 .claude/
 .internal/
+dist/
