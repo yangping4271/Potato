@@ -1,11 +1,6 @@
 import Foundation
 import Observation
 
-private struct PipelineError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
-}
-
 @MainActor @Observable
 final class SubtitlePipeline {
     enum Kind { case recognize, translate }
@@ -116,20 +111,23 @@ final class SubtitlePipeline {
                 if case .recognizing? = status[id] { status[id] = .recognizing(since: started, progress: p) }
             }
         }
-        // 重新识别后旧译文与断句结果已失效
-        for name in ["source.srt", "source.en.srt", "source.zh.srt", "source.ass"] {
-            try? fm.removeItem(at: item.folder.appending(path: name))
+        try Task.checkCancellation()
+        try Data(contentsOf: tmp).write(to: item.sourceSRT, options: .atomic)
+        // 原文替换成功后，旧译文与断句结果才失效。
+        for subtitle in [item.sourceEN, item.sourceZH] {
+            try? fm.removeItem(at: subtitle)
         }
-        try fm.moveItem(at: tmp, to: item.sourceSRT)
     }
 
     private func translate(_ item: LibraryItem) async throws {
         status[item.id] = .translating(since: .now)
         translationStage[item.id] = nil
         stageDone[item.id] = 0
-        defer { translationStage[item.id] = nil }
-        try? FileManager.default.removeItem(at: item.sourceZH)
         let id = item.id
+        defer {
+            translationStage[id] = nil
+            stageDone[id] = nil
+        }
         do {
             let report = try await Translator(config: AppSettings.llmConfig).translate(
                 sourceSRT: item.sourceSRT, outputEN: item.sourceEN, outputZH: item.sourceZH,
@@ -158,11 +156,5 @@ final class SubtitlePipeline {
         _ = try? h.seekToEnd()
         try? h.write(contentsOf: Data((text + "\n").utf8))
         try? h.close()
-    }
-
-    private func failure(_ title: String, _ item: LibraryItem) -> PipelineError {
-        let log = (try? String(contentsOf: item.logURL, encoding: .utf8)) ?? ""
-        let tail = log.split(separator: "\n", omittingEmptySubsequences: true).suffix(20).joined(separator: "\n")
-        return PipelineError(message: tail.isEmpty ? title : title + "\n" + tail)
     }
 }

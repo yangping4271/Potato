@@ -1,52 +1,74 @@
+import AppKit
+import CoreText
 import SwiftUI
 
 struct SubtitleOverlay: View {
     let model: PlayerModel
     let videoWidth: CGFloat
     let videoHeight: CGFloat
-    let bottomInset: CGFloat
 
     @AppStorage(AppSettings.Key.subtitleMode) private var mode = SubtitleMode.bilingual
-    @AppStorage(AppSettings.Key.subtitleSize) private var size = SubtitleSize.medium
-    @AppStorage(AppSettings.Key.subtitleBackgroundStyle) private var background = SubtitleBackground.outline
-    @AppStorage(AppSettings.Key.translationOnTop) private var translationOnTop = false
+    private var store = SubtitleStyleStore()
 
     var body: some View {
-        let original = (mode == .bilingual || mode == .original) ? model.currentOriginal : nil
-        let translation = (mode == .bilingual || mode == .translation) ? model.currentTranslation : nil
-        let base = size.baseSize(forHeight: videoHeight)
+        SubtitleCaption(original: model.currentOriginal, translation: model.currentTranslation,
+                        mode: mode, appearance: store.appearance, translationOnTop: store.translationOnTop,
+                        videoWidth: videoWidth, videoHeight: videoHeight)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            // 位置只取决于画面与字幕设置，与控制栏显隐、拖动无关；重叠时控制栏在上层
+            .padding(.bottom, store.bottomInset(forHeight: videoHeight))
+            .allowsHitTesting(false)
+    }
+}
+
+/// 字幕渲染器，播放画面、设置预览与预设卡片共用
+struct SubtitleCaption: View {
+    let original: String?
+    let translation: String?
+    let mode: SubtitleMode
+    let appearance: SubtitleAppearance
+    let translationOnTop: Bool
+    let videoWidth: CGFloat
+    let videoHeight: CGFloat
+
+    private var maxWidth: CGFloat { min(videoWidth * 0.84, 1100) }
+
+    var body: some View {
+        let original = (mode == .bilingual || mode == .original) ? self.original : nil
+        let translation = (mode == .bilingual || mode == .translation) ? self.translation : nil
+        let box = appearance.background == .box
         VStack(spacing: 4) {
             if translationOnTop {
-                line(translation, size: base, weight: .semibold, opacity: 1)
-                line(original, size: base * 0.9, weight: .medium, opacity: 0.9)
+                line(translation, .translation)
+                line(original, .original)
             } else {
-                line(original, size: base * 0.9, weight: .medium, opacity: 0.9)
-                line(translation, size: base, weight: .semibold, opacity: 1)
+                line(original, .original)
+                line(translation, .translation)
             }
         }
         .multilineTextAlignment(.center)
-        .frame(maxWidth: min(videoWidth * 0.84, 1100))
-        .padding(.horizontal, background == .box ? 10 : 0)
-        .padding(.vertical, background == .box ? 6 : 0)
-        .background(background == .box ? Color.playerCanvas.opacity(0.6) : .clear,
-                    in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, box ? 10 : 0)
+        .padding(.vertical, box ? 6 : 0)
+        // 底框贴合文字宽度，换行上限仍为画面宽度的 84%
+        .background(box ? Color.playerCanvas.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .frame(maxWidth: maxWidth)
         .opacity(original == nil && translation == nil ? 0 : 1)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.horizontal, 0)
-        .padding(.bottom, bottomInset)
-        .animation(.easeOut(duration: 0.18), value: bottomInset)
-        .allowsHitTesting(false)
     }
 
     @ViewBuilder
-    private func line(_ text: String?, size: CGFloat, weight: Font.Weight, opacity: Double) -> some View {
+    private func line(_ text: String?, _ line: SubtitleLine) -> some View {
         if let text {
-            Text(text)
-                .font(.system(size: size, weight: weight))
-                .foregroundStyle(Color.controlText.opacity(opacity))
+            let style = appearance[line]
+            let size = SubtitleLineStyle.scaled(style.size ?? 32, forHeight: videoHeight)
+            let nsFont = style.font.nsFont(size: size, bold: style.bold)
+            // 可用宽度 = 最大宽度 − 底框内边距 − Text 自身水平内边距
+            let available = maxWidth - (appearance.background == .box ? 20 : 0) - 16
+            Text(SubtitleBalancer.balanced(text, font: nsFont, width: available))
+                .font(Font(nsFont as CTFont))
+                .foregroundStyle(style.color.color)
                 .lineLimit(2)
                 .padding(.horizontal, 8)
-                .modifier(SubtitleOutline(enabled: background == .outline))
+                .modifier(SubtitleOutline(enabled: appearance.background == .outline))
         }
     }
 }
@@ -62,5 +84,38 @@ private struct SubtitleOutline: ViewModifier {
                 .shadow(color: Color.playerCanvas.opacity(0.7), radius: 0, x: 0, y: 1)
                 .shadow(color: Color.playerCanvas.opacity(0.6), radius: 3, x: 0, y: 1)
         } else { content }
+    }
+}
+
+/// 在原本需要两行时，寻找能让两行都放得下的最窄宽度。
+enum SubtitleBalancer {
+    /// 预留的实际排版误差（SwiftUI 与 CoreText 度量的细微差别）
+    private static let slack: CGFloat = 2
+
+    static func balanced(_ text: String, font: NSFont, width availableWidth: CGFloat) -> String {
+        let width = availableWidth - slack
+        guard width > 0, !text.isEmpty, !text.contains(where: \.isNewline) else { return text }
+        let ns = text as NSString
+        let length = ns.length
+        let typesetter = CTTypesetterCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: font]))
+        func fit(_ start: Int, _ w: CGFloat) -> Int { start + CTTypesetterSuggestLineBreak(typesetter, start, Double(w)) }
+
+        guard fit(0, availableWidth) < length else { return text }
+        let firstAtMax = fit(0, width)
+        guard firstAtMax > 0, fit(firstAtMax, width) >= length else { return text }
+        // 二分：两行都放得下的最小宽度
+        var lo: CGFloat = 1, hi = width
+        while hi - lo > 0.5 {
+            let mid = (lo + hi) / 2
+            let b = fit(0, mid)
+            if b > 0, b < length, fit(b, mid) >= length { hi = mid } else { lo = mid }
+        }
+        let b = fit(0, hi)
+        guard b > 0, b < length else { return text }
+        let first = ns.substring(to: b).trimmingCharacters(in: .whitespaces)
+        let second = ns.substring(from: b).trimmingCharacters(in: .whitespaces)
+        guard !first.isEmpty, !second.isEmpty else { return text }
+        return first + "\n" + second
     }
 }

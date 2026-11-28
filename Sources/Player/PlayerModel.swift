@@ -1,13 +1,6 @@
 import AVFoundation
 import Observation
 
-struct TranscriptRow: Identifiable {
-    let id: Int
-    let start: Double
-    let original: String?
-    let translation: String?
-}
-
 @MainActor @Observable
 final class PlayerModel {
     let item: LibraryItem
@@ -19,10 +12,8 @@ final class PlayerModel {
     private(set) var rate: Float = 1
     private(set) var original: [Cue] = []
     private(set) var translation: [Cue] = []
-    private(set) var rows: [TranscriptRow] = []
     private(set) var currentOriginal: String?
     private(set) var currentTranslation: String?
-    private(set) var currentRow: Int?
     private(set) var presentationSize: CGSize = .zero
 
     @ObservationIgnored private var observer: Any?
@@ -68,12 +59,6 @@ final class PlayerModel {
         }
         original = load(item.originalURL)
         translation = load(item.translationURL)
-        rows = base.map { cue in
-            let zh = original.isEmpty ? nil : SRT.cue(at: (cue.start + cue.end) / 2, in: translation)?.text
-            return TranscriptRow(id: cue.id, start: cue.start,
-                                 original: original.isEmpty ? nil : cue.text,
-                                 translation: original.isEmpty ? cue.text : zh)
-        }
         tick(currentTime)
     }
 
@@ -82,10 +67,8 @@ final class PlayerModel {
         isPlaying = player.timeControlStatus != .paused && (duration <= 0 || t < duration - 0.1)
         let o = SRT.cue(at: t, in: original)?.text
         let z = SRT.cue(at: t, in: translation)?.text
-        let row = SRT.index(at: t, in: base)
         if o != currentOriginal { currentOriginal = o }
         if z != currentTranslation { currentTranslation = z }
-        if row != currentRow { currentRow = row }
     }
 
     func play() {

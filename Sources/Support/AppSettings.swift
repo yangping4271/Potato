@@ -11,18 +11,19 @@ enum AppSettings {
         static let proxy = "proxy"
         static let subtitleMode = "subtitleMode"
         static let subtitleSize = "subtitleSize"
-        /// 旧版 Double 不透明度，v0.2 起改用 subtitleBackgroundStyle
-        static let subtitleBackground = "subtitleBackground"
         static let subtitleBackgroundStyle = "subtitleBackgroundStyle"
         static let translationOnTop = "translationOnTop"
+        /// JSON 编码的 SubtitleLineStyle
+        static let subtitleOriginalStyle = "subtitleOriginalStyle"
+        static let subtitleTranslationStyle = "subtitleTranslationStyle"
+        static let subtitleBottomOffset = "subtitleBottomOffset"
         static let appearance = "appearance"
-        static let showTranscript = "showTranscript"
         static let volume = "playerVolume"
         static let muted = "playerMuted"
+        static let libraryViewMode = "libraryViewMode"
     }
 
     static let defaultLibraryRoot = NSHomeDirectory() + "/Movies/Potato"
-    static let defaultConcurrency = 6
     static let apiKeyAccount = "apiKey"
     static let defaultProxy = ""
 
@@ -31,8 +32,7 @@ enum AppSettings {
         return v.isEmpty ? fallback : v
     }
 
-    static func expand(_ path: String) -> String { (path as NSString).expandingTildeInPath }
-    static func isExecutable(_ path: String) -> Bool { FileManager.default.isExecutableFile(atPath: expand(path)) }
+    private static func expand(_ path: String) -> String { (path as NSString).expandingTildeInPath }
 
     static var libraryRoot: URL { URL(fileURLWithPath: expand(string(Key.libraryRoot, defaultLibraryRoot))) }
     static var llmConfig: LLMConfig {
@@ -67,7 +67,6 @@ enum AppSettings {
     }
     /// 允许用户清空代理，因此不做空值回退。
     static var proxy: String { UserDefaults.standard.string(forKey: Key.proxy) ?? defaultProxy }
-
 }
 
 func formatTime(_ seconds: Double) -> String {

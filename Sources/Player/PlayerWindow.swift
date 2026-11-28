@@ -28,13 +28,22 @@ private struct WindowGrabber: NSViewRepresentable {
 struct PlayerWindow: View {
     let itemID: UUID
     @Environment(Library.self) private var library
+    @Environment(LibraryNavigation.self) private var navigation
+
+    /// 播放时窗口最小内容尺寸；资料库的 880×560 只在资料库界面生效
+    static let minSize = CGSize(width: 400, height: 240)
 
     var body: some View {
         if let item = library.items.first(where: { $0.id == itemID }) {
             PlayerContent(item: item)
-                .modelDownloadConfirmation()
         } else {
-            ContentUnavailableView("找不到这个视频", systemImage: "film", description: Text("它可能已从资料库移除。"))
+            ContentUnavailableView {
+                Label("找不到这个视频", systemImage: "film")
+            } description: {
+                Text("它可能已从资料库移除。")
+            } actions: {
+                Button("返回资料库") { navigation.closePlayer() }
+            }
         }
     }
 }
@@ -43,27 +52,25 @@ private struct PlayerContent: View {
     let item: LibraryItem
     @State private var model: PlayerModel
     @Environment(Library.self) private var library
+    @Environment(LibraryNavigation.self) private var navigation
     @AppStorage(AppSettings.Key.subtitleMode) private var mode = SubtitleMode.bilingual
     @AppStorage(AppSettings.Key.fullscreenOnOpen) private var fullscreenOnOpen = false
-    @AppStorage(AppSettings.Key.showTranscript) private var showPanel = false
     @AppStorage(AppSettings.Key.volume) private var volume = 1.0
     @AppStorage(AppSettings.Key.muted) private var muted = false
 
-    @State private var chromeVisible = true
+    @State private var chromeVisible = false
     @State private var subtitlesOpen = false
-    @State private var controlHover = false
-    @State private var menuOpen = false
     @State private var dragging = false
-    @State private var hideTask: Task<Void, Never>?
     @State private var window: NSWindow?
+    @State private var saved: SavedWindow?
+    @State private var didFit = false
     @State private var monitor: Any?
     @State private var outsideMonitor: Any?
     @State private var didAutoFullscreen = false
     @State private var isFullscreen = false
-    /// 全屏切换时控制栏会滑到静止指针下；指针真正移动前不把悬停当作阻止隐藏的理由
-    @State private var hoverArmed = true
-    @State private var armPoint = NSPoint.zero
-    @State private var controlFrame = CGRect.zero
+    @State private var barSize = CGSize(width: ControlBar.maxWidth, height: 86)
+    /// 控制栏相对默认位置（右侧、2/3 高度）的偏移，仅在本窗口生命周期内记住
+    @State private var barOffset = CGSize.zero
 
     init(item: LibraryItem) {
         self.item = item
@@ -71,68 +78,56 @@ private struct PlayerContent: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            videoArea
-            if showPanel {
-                SidePanel(model: model)
-                    .frame(width: 340)
-                    .overlay(alignment: .leading) { Color.controlSeparator.frame(width: 1) }
-            }
-        }
+        videoArea
         .background(Color.playerChrome)
-        .frame(minWidth: 640, minHeight: 400)
+        .frame(minWidth: PlayerWindow.minSize.width, minHeight: PlayerWindow.minSize.height)
         .focusedSceneValue(\.playerModel, model)
-        .navigationTitle(item.title)
+        .navigationTitle(displayName)
+        .toolbar(.hidden, for: .windowToolbar)
         .background(WindowGrabber { configureWindow($0) })
         .onAppear {
             model.start()
             model.applyVolume(volume, muted: muted)
             installMonitor()
-            wake()
         }
         .onDisappear {
             model.stop()
-            hideTask?.cancel()
             if let monitor { NSEvent.removeMonitor(monitor) }
             if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
             monitor = nil
             outsideMonitor = nil
+            restoreWindow()
         }
         .onChange(of: library.revision) { model.reloadSubtitles() }
-        .onChange(of: model.isPlaying) { _, playing in
-            if playing { wake() }
-            else { chromeVisible = true; hideTask?.cancel(); NSCursor.setHiddenUntilMouseMoves(false) }
-        }
-        .onChange(of: subtitlesOpen) { _, open in if open { wake() } else { scheduleHide() } }
-        .onChange(of: controlHover) { _, hover in if hover && hoverArmed { wake() } else { scheduleHide() } }
-        .onChange(of: dragging) { _, active in if active { wake() } else { scheduleHide() } }
-        .onChange(of: menuOpen) { _, open in if open { wake() } else { scheduleHide() } }
-        .onChange(of: chromeVisible) {
-            if isFullscreen { window?.titleVisibility = chromeVisible ? .visible : .hidden }
-        }
+        .onChange(of: dragging) { _, active in if !active { syncChromeToPointer() } }
+        .onChange(of: chromeVisible) { setTrafficLights(chromeVisible) }
         .onChange(of: volume) { model.applyVolume(volume, muted: muted) }
         .onChange(of: muted) { model.applyVolume(volume, muted: muted) }
+        .onChange(of: model.presentationSize) { fitWindow(); updateAspectLock() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
             guard note.object as? NSWindow === window else { return }
-            window?.titleVisibility = chromeVisible ? .visible : .hidden
+            setTrafficLights(true)
             isFullscreen = true
+            window?.contentResizeIncrements = NSSize(width: 1, height: 1)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             guard note.object as? NSWindow === window else { return }
             // 原生全屏默认自动隐藏菜单栏与 Dock，不再改 presentationOptions（会导致重入后画面偏移）。
-            hoverArmed = false; armPoint = NSEvent.mouseLocation
-            wake()
+            syncChromeToPointer()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
             guard note.object as? NSWindow === window else { return }
-            window?.titleVisibility = .visible
             isFullscreen = false
-            hoverArmed = false; armPoint = NSEvent.mouseLocation
-            wake()
+            // 从全屏打开播放器时，退出全屏后 AppKit 恢复的才是资料库窗口尺寸
+            if saved?.frame == nil { saved?.frame = window?.frame }
+            if !didFit { fitWindow() }
+            updateAspectLock()
+            setTrafficLights(chromeVisible)
+            syncChromeToPointer()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
             guard note.object as? NSWindow === window else { return }
-            hideWhenOutside()
+            syncChromeToPointer()
         }
     }
 
@@ -140,43 +135,112 @@ private struct PlayerContent: View {
         GeometryReader { geo in
             let rect = videoRect(in: geo.size)
             ZStack {
+                // 画面比例与窗口不一致时（极端比例、全屏）统一用深色留边
                 Color.playerCanvas
                 VideoSurface(player: model.player)
                     .contentShape(Rectangle())
                     .gesture(TapGesture(count: 2).exclusively(before: TapGesture(count: 1)).onEnded { value in
                         switch value {
                         case .first: toggleFullscreen()
-                        case .second:
-                            model.togglePlay()
-                            wake()
+                        case .second: model.togglePlay()
                         }
                     })
-                SubtitleOverlay(model: model, videoWidth: rect.width, videoHeight: rect.height,
-                                bottomInset: chromeVisible
-                                    ? max(max(32, rect.height * 0.05), rect.maxY - (geo.size.height - 110))
-                                    : max(32, rect.height * 0.05))
+                    .simultaneousGesture(WindowDragGesture(), isEnabled: !isFullscreen)
+                SubtitleOverlay(model: model, videoWidth: rect.width, videoHeight: rect.height)
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX, y: rect.midY)
                 if chromeVisible {
-                    ControlBar(model: model, subtitlesOpen: $subtitlesOpen, showPanel: $showPanel,
-                               hovering: $controlHover, dragging: $dragging, menuOpen: $menuOpen,
+                    titleBar
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    closeButton
+                        .padding(.leading, isFullscreen ? 16 : 12)
+                        .padding(.top, isFullscreen ? 16 : Self.titlebarHeight + 6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .transition(.opacity)
+                    ControlBar(model: model, subtitlesOpen: $subtitlesOpen,
+                               dragging: $dragging,
                                isFullscreen: isFullscreen,
-                               videoWidth: geo.size.width,
+                               viewport: geo.size, size: barSize, offset: $barOffset,
                                onFullscreen: toggleFullscreen, onEscape: escape)
-                        .frame(maxWidth: 960)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { controlFrame = $0 }
-                        .padding(.horizontal, isFullscreen ? 20 : 16)
-                        .padding(.bottom, 16)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { barSize = $0 }
+                        .offset(shownOffset(in: geo.size))
+                        .padding(.top, ControlBar.defaultY(viewport: geo.size, size: barSize))
+                        .padding(.trailing, ControlBar.margin)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.18), value: chromeVisible)
             .onContinuousHover { phase in
-                if case .active = phase { wake() }
-                else if let window, !window.frame.contains(NSEvent.mouseLocation) { hideWhenOutside() }
+                if case .active = phase { chromeVisible = true }
+                else { syncChromeToPointer() }
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    static let titlebarHeight: CGFloat = 28
+
+    /// 进入播放器前的窗口状态，返回资料库时恢复
+    struct SavedWindow {
+        var frame: NSRect?
+        let fullSize: Bool
+        let transparent: Bool
+        let titleVisibility: NSWindow.TitleVisibility
+        let separator: NSTitlebarSeparatorStyle
+        let increments: NSSize
+    }
+
+    /// 原始文件名（含扩展名）；旧条目没有 sourcePath 时退回标题 + 本地视频扩展名
+    private var displayName: String {
+        let name = (item.sourcePath as NSString).lastPathComponent
+        if !name.isEmpty { return name }
+        let ext = item.videoURL.pathExtension
+        return ext.isEmpty || item.title.hasSuffix("." + ext) ? item.title : "\(item.title).\(ext)"
+    }
+
+    /// 居中文件名，与红绿灯同一行；顶部渐变只为文字提供对比，不拦截点击
+    private var titleBar: some View {
+        let scrim = Color.playerCanvas
+        return Text(displayName)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Color.controlText)
+            .shadow(color: scrim.opacity(0.6), radius: 3)
+            .lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 84)
+            .frame(maxWidth: .infinity)
+            .frame(height: Self.titlebarHeight)
+            .padding(.top, isFullscreen ? 12 : 0)
+            .padding(.bottom, 36)
+            .background(LinearGradient(colors: [scrim.opacity(0.45), scrim.opacity(0)], startPoint: .top, endPoint: .bottom))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var closeButton: some View {
+        Button { navigation.closePlayer() } label: {
+            Label("关闭", systemImage: "xmark")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Color.controlText)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background { PlaybackChrome(cornerRadius: 8) }
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .help("关闭播放并返回资料库")
+    }
+
+    private func setTrafficLights(_ visible: Bool) {
+        guard let window, !isFullscreen else { return }
+        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(kind)?.animator().alphaValue = visible ? 1 : 0
+        }
+    }
+
+    private func shownOffset(in viewport: CGSize) -> CGSize {
+        ControlBar.clamp(barOffset, viewport: viewport, size: barSize)
     }
 
     private func videoRect(in viewport: CGSize) -> CGRect {
@@ -192,38 +256,99 @@ private struct PlayerContent: View {
     }
 
     private func configureWindow(_ candidate: NSWindow?) {
-        guard let candidate else { return }
-        if window !== candidate { window = candidate }
-        candidate.appearance = NSAppearance(named: .darkAqua)
+        guard let candidate, window !== candidate, navigation.playingItemID == item.id else { return }
+        window = candidate
+        isFullscreen = candidate.styleMask.contains(.fullScreen)
+        saved = SavedWindow(frame: isFullscreen ? nil : candidate.frame,
+                            fullSize: candidate.styleMask.contains(.fullSizeContentView),
+                            transparent: candidate.titlebarAppearsTransparent,
+                            titleVisibility: candidate.titleVisibility,
+                            separator: candidate.titlebarSeparatorStyle,
+                            increments: candidate.contentResizeIncrements)
         candidate.collectionBehavior.insert(.fullScreenPrimary)
-        candidate.minSize = NSSize(width: 640, height: 400)
-        candidate.toolbar = nil
-        if fullscreenOnOpen, !didAutoFullscreen {
+        candidate.styleMask.insert(.fullSizeContentView)
+        candidate.titlebarAppearsTransparent = true
+        candidate.titleVisibility = .hidden
+        candidate.titlebarSeparatorStyle = .none
+        fitWindow()
+        updateAspectLock()
+        syncChromeToPointer()
+        setTrafficLights(chromeVisible)
+        if fullscreenOnOpen, !isFullscreen, !didAutoFullscreen {
             didAutoFullscreen = true
-            Task { @MainActor in candidate.toggleFullScreen(nil) }
+            Task { @MainActor in
+                if navigation.playingItemID == item.id { candidate.toggleFullScreen(nil) }
+            }
         }
+    }
+
+    /// 窗口化时按视频显示比例调整窗口：保留当前宽度与左上角位置，限制在屏幕可见区域内。
+    /// 全屏及其过渡期间不改尺寸；画面始终 resizeAspect，无法贴合时由深色留边承接。
+    private func fitWindow() {
+        let size = model.presentationSize
+        guard let window, !isFullscreen, !window.styleMask.contains(.fullScreen),
+              size.width > 0, size.height > 0, let visible = window.screen?.visibleFrame else { return }
+        didFit = true
+        let aspect = size.width / size.height
+        let limit = window.contentRect(forFrameRect: visible).size
+        let current = window.contentRect(forFrameRect: window.frame).width
+        var videoWidth = min(max(current, PlayerWindow.minSize.width), limit.width, limit.height * aspect)
+        videoWidth = max(videoWidth, PlayerWindow.minSize.width)
+        let height = min(limit.height, max(PlayerWindow.minSize.height, videoWidth / aspect))
+        var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: videoWidth, height: height))
+        frame.origin.x = min(max(window.frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(window.frame.maxY - frame.height, visible.minY), visible.maxY - frame.height)
+        guard abs(frame.width - window.frame.width) > 1 || abs(frame.height - window.frame.height) > 1
+                || abs(frame.minY - window.frame.minY) > 1 || abs(frame.minX - window.frame.minX) > 1 else { return }
+        window.setFrame(frame, display: true, animate: window.isVisible)
+    }
+
+    /// 比例常规时锁定内容比例，拖动缩放不出现留边；其余情况解除锁定
+    private func updateAspectLock() {
+        guard let window, !isFullscreen, !window.styleMask.contains(.fullScreen) else { return }
+        let size = model.presentationSize
+        let aspect = size.height > 0 ? size.width / size.height : 0
+        if (0.5...3).contains(aspect) { window.contentAspectRatio = size }
+        else { window.contentResizeIncrements = NSSize(width: 1, height: 1) }
+    }
+
+    private func restoreWindow() {
+        guard let window, let saved else { return }
+        self.saved = nil
+        if !saved.fullSize { window.styleMask.remove(.fullSizeContentView) }
+        window.titlebarAppearsTransparent = saved.transparent
+        window.titleVisibility = saved.titleVisibility
+        window.titlebarSeparatorStyle = saved.separator
+        window.contentResizeIncrements = saved.increments
+        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(kind)?.alphaValue = 1
+        }
+        guard var frame = saved.frame, !window.styleMask.contains(.fullScreen), window.isVisible,
+              let visible = window.screen?.visibleFrame else { return }
+        // 恢复资料库尺寸，但沿用用户在播放期间移动后的左上角
+        frame.origin.x = min(max(window.frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(window.frame.maxY - frame.height, visible.minY), visible.maxY - frame.height)
+        window.setFrame(frame, display: true, animate: true)
     }
 
     private func installMonitor() {
         guard monitor == nil else { return }
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { _ in
-            if let window, !window.frame.contains(NSEvent.mouseLocation) { hideWhenOutside() }
+            if let window, !pointerIsInside(window) { hideChrome() }
         }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved]) { event in
-            guard let window, NSApp.keyWindow === window else { return event }
+            guard let window else { return event }
             if event.type == .mouseMoved {
-                if event.window === window {
-                    if NSEvent.mouseLocation != armPoint { hoverArmed = true }
-                    wake()
-                }
-                else if !window.frame.contains(NSEvent.mouseLocation) { hideWhenOutside() }
+                if event.window === window { chromeVisible = true }
+                else if !pointerIsInside(window) { hideChrome() }
                 return event
             }
+            guard NSApp.keyWindow === window else { return event }
             if event.keyCode == 53, isFullscreen || subtitlesOpen { escape(); return nil }
             guard !(window.firstResponder is NSText) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if flags.contains(.command) && flags.contains(.control), event.charactersIgnoringModifiers?.lowercased() == "f" {
-                toggleFullscreen(); wake(); return nil
+                toggleFullscreen(); return nil
             }
             guard flags.isDisjoint(with: [.command, .control, .option]) else { return event }
             let shift = flags.contains(.shift)
@@ -249,15 +374,15 @@ private struct PlayerContent: View {
                     case "]": stepRate(1)
                     case "\\": model.setRate(1)
                     case "c": cycleMode()
-                    case "s": subtitlesOpen.toggle()
-                    case "t": showPanel.toggle()
+                    case "s":
+                        if !subtitlesOpen { chromeVisible = true }
+                        subtitlesOpen.toggle()
                     case "f": toggleFullscreen()
                     default: handled = false
                     }
                 }
             }
-            if handled { wake(); return nil }
-            return event
+            return handled ? nil : event
         }
     }
 
@@ -283,45 +408,30 @@ private struct PlayerContent: View {
         else { volume = next; muted = false }
     }
 
-    private func toggleFullscreen() { window?.toggleFullScreen(nil); wake() }
+    private func toggleFullscreen() { window?.toggleFullScreen(nil) }
 
     private func escape() {
         subtitlesOpen = false
         if isFullscreen { window?.toggleFullScreen(nil) }
-        wake()
+        syncChromeToPointer()
     }
 
-    private func wake() {
-        chromeVisible = true
-        NSCursor.setHiddenUntilMouseMoves(false)
-        scheduleHide()
+    private func pointerIsInside(_ window: NSWindow) -> Bool {
+        let point = NSEvent.mouseLocation
+        if window.frame.contains(point) { return true }
+        return subtitlesOpen && window.childWindows?.contains {
+            $0.isVisible && $0.frame.contains(point)
+        } == true
     }
 
-    /// 控制栏出现在静止指针下时 onHover 不触发，所以同时按几何位置判断
-    private func overControls() -> Bool {
-        guard hoverArmed else { return false }
-        if controlHover { return true }
-        guard let view = window?.contentView else { return false }
-        var p = view.convert(window!.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-        if !view.isFlipped { p.y = view.bounds.height - p.y }
-        return controlFrame.contains(p)
+    private func syncChromeToPointer() {
+        if let window, pointerIsInside(window) { chromeVisible = true }
+        else { hideChrome() }
     }
 
-    private func scheduleHide() {
-        hideTask?.cancel()
-        guard model.isPlaying, !subtitlesOpen, !overControls(), !dragging, !menuOpen else { return }
-        hideTask = Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled, model.isPlaying, !subtitlesOpen, !overControls(), !dragging, !menuOpen else { return }
-            chromeVisible = false
-            if let window, window.frame.contains(NSEvent.mouseLocation) {
-                NSCursor.setHiddenUntilMouseMoves(true)
-            }
-        }
-    }
-
-    private func hideWhenOutside() {
-        hideTask?.cancel()
-        if model.isPlaying, !subtitlesOpen, !dragging, !menuOpen { chromeVisible = false }
+    private func hideChrome() {
+        guard !dragging else { return }
+        subtitlesOpen = false
+        chromeVisible = false
     }
 }

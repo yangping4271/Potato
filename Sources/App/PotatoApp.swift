@@ -1,9 +1,12 @@
+import AppKit
 import SwiftUI
 
 @main
 struct PotatoApp: App {
+    @NSApplicationDelegateAdaptor(PotatoAppDelegate.self) private var appDelegate
     @State private var library: Library
     @State private var pipeline: SubtitlePipeline
+    @State private var navigation = LibraryNavigation()
     @AppStorage(AppSettings.Key.appearance) private var appearance = AppearanceMode.system
 
     init() {
@@ -15,48 +18,62 @@ struct PotatoApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Potato") {
-            LibraryView()
+        Window("Potato", id: LibraryNavigation.windowID) {
+            LibraryView(navigation: navigation)
                 .environment(library)
                 .environment(pipeline)
-                .frame(minWidth: 880, minHeight: 560)
-                .onAppear { appearance.apply() }
-                .onChange(of: appearance) { _, mode in mode.apply() }
+                .environment(navigation)
+                .modifier(RootMinSize(navigation: navigation))
         }
+        .onChange(of: appearance, initial: true) { _, mode in mode.apply() }
+        .defaultLaunchBehavior(.presented)
         .defaultSize(width: 1100, height: 700)
         .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("导入视频…") { library.presentImportPanel() }
-                    .keyboardShortcut("o")
-            }
-            PlayerCommands()
+            PotatoCommands(library: library, navigation: navigation, appDelegate: appDelegate)
         }
+    }
+}
 
-        WindowGroup("播放", for: UUID.self) { $id in
-            if let id {
-                PlayerWindow(itemID: id)
-                    .environment(library)
-                    .environment(pipeline)
-            }
-        }
-        .defaultSize(width: 1280, height: 760)
+@MainActor
+private final class PotatoAppDelegate: NSObject, NSApplicationDelegate {
+    var openWindow: OpenWindowAction?
 
-        Settings {
-            TabView {
-                GeneralSettings()
-                    .tabItem { Label("通用", systemImage: "gearshape") }
-                SubtitleSettings()
-                    .tabItem { Label("字幕", systemImage: "captions.bubble") }
-                RecognitionSettings()
-                    .tabItem { Label("识别", systemImage: "waveform") }
-                ProviderSettingsView()
-                    .tabItem { Label("AI 供应商", systemImage: "sparkles") }
-            }
-            .frame(width: 760, height: 520)
-            .environment(library)
-            .environment(pipeline)
-            .onAppear { appearance.apply() }
-            .onChange(of: appearance) { _, mode in mode.apply() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard !hasVisibleWindows, let openWindow else { return true }
+        openWindow(id: LibraryNavigation.windowID)
+        return false
+    }
+}
+
+private struct PotatoCommands: Commands {
+    let library: Library
+    let navigation: LibraryNavigation
+    weak var appDelegate: PotatoAppDelegate?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        // Keep the scene's action available after all window content is gone.
+        let _ = (appDelegate?.openWindow = openWindow)
+
+        CommandGroup(replacing: .appSettings) {
+            Button("设置…") { navigation.openSettings(using: openWindow) }
+                .keyboardShortcut(",")
         }
+        CommandGroup(replacing: .newItem) {
+            Button("导入视频…") { library.presentImportPanel() }
+                .keyboardShortcut("o")
+        }
+        PlayerCommands()
+    }
+}
+
+/// 资料库保持 880×560；播放时放宽到播放器自身下限，窗口才能按视频比例缩放
+private struct RootMinSize: ViewModifier {
+    let navigation: LibraryNavigation
+
+    func body(content: Content) -> some View {
+        let playing = navigation.playingItemID != nil
+        content.frame(minWidth: playing ? PlayerWindow.minSize.width : 880,
+                      minHeight: playing ? PlayerWindow.minSize.height : 560)
     }
 }

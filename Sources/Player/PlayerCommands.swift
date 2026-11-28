@@ -9,10 +9,10 @@ struct PlayerCommands: Commands {
                 .keyboardShortcut("f", modifiers: [.control, .command])
                 .disabled(model == nil)
             Button("上一句") { model?.previousCue() }
-                .keyboardShortcut("[")
+                .keyboardShortcut("[", modifiers: .command)
                 .disabled(model == nil)
             Button("下一句") { model?.nextCue() }
-                .keyboardShortcut("]")
+                .keyboardShortcut("]", modifiers: .command)
                 .disabled(model == nil)
         }
     }

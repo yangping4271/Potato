@@ -67,6 +67,7 @@ struct Translator: Sendable {
                 zh.append(TextCue(text: chinese, start: seg.start, end: seg.end))
             }
         }
+        try Task.checkCancellation()
         try SRTFile.write(en, to: outputEN)
         try SRTFile.write(zh, to: outputZH)
 

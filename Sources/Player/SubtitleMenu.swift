@@ -15,8 +15,8 @@ struct ChipPicker<T: Hashable>: View {
                     Text(label(option))
                         .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8).padding(.vertical, 6)
-                        .background(selected ? Color.accent : Color.controlHover, in: Capsule())
-                        .foregroundStyle(selected ? Color.onAccent : Color.controlText)
+                        .background(selected ? Color.accent : Color.playerHover, in: Capsule())
+                        .foregroundStyle(selected ? Color.onAccent : Color.playerText)
                 }
                 .buttonStyle(.plain)
                 .disabled(!enabled(option))
@@ -28,15 +28,20 @@ struct ChipPicker<T: Hashable>: View {
 struct PipelineStatusView: View {
     let item: LibraryItem
     var compact = false
+    var onNavigate: () -> Void = {}
     @Environment(SubtitlePipeline.self) private var pipeline
-    @Environment(\.openSettings) private var openSettings
+    @Environment(LibraryNavigation.self) private var navigation
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if pipeline.needsProvider.contains(item.id) {
                 Label("英文字幕已生成，设置 AI 供应商后可翻译", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(Color.warning)
-                Button("打开 AI 设置") { openSettings() }
+                Button("打开 AI 设置") {
+                    onNavigate()
+                    navigation.openSettings(.providers, using: openWindow)
+                }
             } else if let notice = pipeline.notice[item.id] {
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(Color.warning)
@@ -95,11 +100,9 @@ struct PipelineStatusView: View {
 
 struct SubtitleMenu: View {
     let model: PlayerModel
+    let onClose: () -> Void
     @Environment(SubtitlePipeline.self) private var pipeline
-    @Environment(\.openSettings) private var openSettings
     @AppStorage(AppSettings.Key.subtitleMode) private var mode = SubtitleMode.bilingual
-    @AppStorage(AppSettings.Key.subtitleSize) private var size = SubtitleSize.medium
-    @AppStorage(AppSettings.Key.subtitleBackgroundStyle) private var background = SubtitleBackground.outline
 
     var body: some View {
         let item = model.item
@@ -107,6 +110,11 @@ struct SubtitleMenu: View {
         let hasTranslation = !model.translation.isEmpty
         let busy = pipeline.isBusy(item.id)
         VStack(alignment: .leading, spacing: 12) {
+            section("播放速度") {
+                ChipPicker(selection: Binding(get: { model.rate }, set: { model.setRate($0) }),
+                           options: ControlBar.rates, label: ControlBar.rateLabel)
+            }
+            divider
             section("显示") {
                 ChipPicker(selection: $mode, options: SubtitleMode.allCases, label: \.label) { option in
                     switch option {
@@ -121,7 +129,7 @@ struct SubtitleMenu: View {
             }
             divider
             section("字幕生成") {
-                PipelineStatusView(item: item)
+                PipelineStatusView(item: item, onNavigate: onClose)
                 if !hasOriginal {
                     Button("生成双语字幕") { pipeline.request(item, .translate) }
                         .buttonStyle(.borderedProminent).disabled(busy)
@@ -132,19 +140,9 @@ struct SubtitleMenu: View {
                     }.disabled(busy)
                 }
             }
-            divider
-            section("外观") {
-                Text("字号").foregroundStyle(Color.controlTextSecondary)
-                ChipPicker(selection: $size, options: SubtitleSize.allCases, label: \.label)
-                Text("背景").foregroundStyle(Color.controlTextSecondary)
-                ChipPicker(selection: $background, options: SubtitleBackground.allCases, label: \.label)
-            }
-            divider
-            Button("字幕设置…") { openSettings() }
-                .buttonStyle(.plain).foregroundStyle(Color.accent)
         }
         .font(.system(size: 11))
-        .foregroundStyle(Color.controlText)
+        .foregroundStyle(Color.playerText)
         .padding(16)
         .frame(width: 320)
         .background(Color.playerChrome)

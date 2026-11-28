@@ -41,6 +41,10 @@ struct Terminology: Sendable {
 
     static func parse(_ url: URL) -> [Entry] {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parse(text: content)
+    }
+
+    static func parse(text content: String) -> [Entry] {
         var inSection = false
         var out: [Entry] = []
         for raw in content.split(whereSeparator: \.isNewline) {
