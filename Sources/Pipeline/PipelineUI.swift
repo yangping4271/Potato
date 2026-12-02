@@ -15,7 +15,7 @@ private struct ModelDownloadConfirmation: ViewModifier {
         ) {
             Button("取消", role: .cancel) { pipeline.pendingDownload = nil }
             Button("下载并继续") {
-                if let p = pipeline.pendingDownload { pipeline.enqueue(p.item, p.kind) }
+                if let item = pipeline.pendingDownload { pipeline.enqueueRecognition(item) }
                 pipeline.pendingDownload = nil
             }
         } message: {
@@ -33,7 +33,7 @@ struct SubtitleStatusChip: View {
     private var display: (symbol: String, title: String, color: Color, active: Bool) {
         switch pipeline.status[item.id] {
         case .queued?:
-            return ("clock", "等待中", .info, false)
+            return ("clock", "等待识别", .info, false)
         case .downloadingModel?:
             if case .downloading(let done, let total) = ModelStore.shared.state {
                 return ("", "模型 \(done)/\(total)", .info, true)
@@ -41,20 +41,9 @@ struct SubtitleStatusChip: View {
             return ("", "下载模型", .info, true)
         case .recognizing(_, let progress)?:
             return ("", progress.map { "识别 \(Int($0 * 100))%" } ?? "识别中", .info, true)
-        case .translating?:
-            let stage = pipeline.translationStage[item.id]?
-                .replacingOccurrences(of: "翻译中 ", with: "翻译 ")
-                .replacingOccurrences(of: " 批", with: "") ?? "翻译中"
-            return ("", stage, .info, true)
         case .failed?:
-            return ("exclamationmark.triangle.fill", "生成失败", .error, false)
+            return ("exclamationmark.triangle.fill", "识别失败", .error, false)
         case nil:
-            if pipeline.needsProvider.contains(item.id) {
-                return ("exclamationmark.triangle.fill", "待翻译", .warning, false)
-            }
-            if let notice = pipeline.notice[item.id] {
-                return ("exclamationmark.triangle.fill", notice, .warning, false)
-            }
             switch library.state(of: item) {
             case .none: return ("captions.bubble", "无字幕", .textSecondary, false)
             case .original: return ("captions.bubble", "仅原文", .textSecondary, false)
@@ -80,7 +69,6 @@ struct SubtitleStatusChip: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(value.color.opacity(0.1), in: Capsule())
-        .help(pipeline.needsProvider.contains(item.id)
-              ? "英文字幕已生成，设置 AI 供应商后可翻译" : value.title)
+        .help(value.title)
     }
 }

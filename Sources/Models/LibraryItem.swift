@@ -2,11 +2,6 @@ import Foundation
 
 enum SubtitleState: Equatable, Sendable {
     case none, original, partial(done: Int, total: Int), bilingual
-
-    var isPartial: Bool {
-        if case .partial = self { return true }
-        return false
-    }
 }
 
 struct LibraryItem: Identifiable, Hashable, Codable, Sendable {

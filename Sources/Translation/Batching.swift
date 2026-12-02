@@ -1,9 +1,9 @@
 import Foundation
 
 enum Batching {
-    /// 统一采用中小均衡批次（约 40~60 秒视频），按需翻译首字更快且与完整翻译共享确定性缓存边界。
+    /// 统一采用中小均衡批次（约 40~60 秒视频），按需翻译首字更快且边界稳定。
     static let minSize = 4, maxSize = 12, targetSize = 8, maxWords = 150
-    static var signature: String { "v1-min\(minSize)-t\(targetSize)-max\(maxSize)-w\(maxWords)" }
+    static var signature: String { "v5-min\(minSize)-t\(targetSize)-max\(maxSize)-w\(maxWords)-bilingual-split" }
 
     /// 在句数与词数限制内，把连续预分句分成尽量均衡的批（DP，代价函数同原实现）。返回每批包含的句子区间。
     static func partition(_ sentences: [Range<Int>],

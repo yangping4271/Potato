@@ -1,33 +1,20 @@
 import Foundation
 import Observation
 
+/// 后台本地语音识别队列（翻译完全由播放器的按需翻译会话负责）。
 @MainActor @Observable
 final class SubtitlePipeline {
-    enum Kind: Equatable { case recognize, translate }
-
     enum Status: Equatable {
         case queued
         case downloadingModel
         case recognizing(since: Date, progress: Double?)
-        case translating(since: Date)
         case failed(String)
     }
 
-    private struct Job {
-        let item: LibraryItem
-        let kind: Kind
-    }
-
     private(set) var status: [UUID: Status] = [:]
-    /// 翻译进度文案（如“翻译中 3/12 批”）；完成后的提示（如“3 条未翻译”），下次入队时清除。
-    private(set) var translationStage: [UUID: String] = [:]
-    private(set) var notice: [UUID: String] = [:]
-    /// 识别已完成但未配置 AI 供应商，翻译未执行。
-    private(set) var needsProvider: Set<UUID> = []
     /// 等待用户确认下载识别模型的请求（由 `.modelDownloadConfirmation()` 呈现）。
-    var pendingDownload: (item: LibraryItem, kind: Kind)?
-    @ObservationIgnored private var stageDone: [UUID: Int] = [:]
-    @ObservationIgnored private var queue: [Job] = []
+    var pendingDownload: LibraryItem?
+    @ObservationIgnored private var queue: [LibraryItem] = []
     @ObservationIgnored private var current: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private let library: Library
 
@@ -38,58 +25,48 @@ final class SubtitlePipeline {
         return status[id] != nil
     }
 
-    /// UI 入口：需要识别且模型未就绪时先请求用户确认下载，否则直接入队。
-    func request(_ item: LibraryItem, _ kind: Kind) {
-        let needsASR = kind == .recognize || !FileManager.default.fileExists(atPath: item.sourceSRT.path)
-        if needsASR, ModelStore.shared.state == .missing {
-            pendingDownload = (item, kind)
+    /// UI 入口：模型未就绪时先请求用户确认下载，否则直接入队识别。
+    func requestRecognition(_ item: LibraryItem) {
+        if ModelStore.shared.state == .missing {
+            pendingDownload = item
         } else {
-            enqueue(item, kind)
+            enqueueRecognition(item)
         }
     }
 
-    /// `.translate` 在缺少 source.srt 时会先识别，即“一键生成双语”。
-    func enqueue(_ item: LibraryItem, _ kind: Kind) {
+    func enqueueRecognition(_ item: LibraryItem) {
         guard !isBusy(item.id) else { return }
-        notice[item.id] = nil
-        needsProvider.remove(item.id)
         status[item.id] = .queued
-        queue.append(Job(item: item, kind: kind))
+        queue.append(item)
         pump()
     }
 
     func cancel(_ id: UUID) {
-        queue.removeAll { $0.item.id == id }
+        queue.removeAll { $0.id == id }
         if current?.id == id { current?.task.cancel() } else { status[id] = nil }
     }
 
     private func pump() {
         guard current == nil, !queue.isEmpty else { return }
-        let job = queue.removeFirst()
+        let item = queue.removeFirst()
         let task = Task {
-            await run(job)
+            await run(item)
             current = nil
             library.revision += 1
             pump()
         }
-        current = (job.item.id, task)
+        current = (item.id, task)
     }
 
-    private func run(_ job: Job) async {
-        let item = job.item
+    private func run(_ item: LibraryItem) async {
         try? Data().write(to: item.logURL)
         do {
-            if job.kind == .recognize || !FileManager.default.fileExists(atPath: item.sourceSRT.path) {
-                try await recognize(item)
-            }
-            if job.kind == .translate { try await translate(item) }
+            try await recognize(item)
             status[item.id] = nil
         } catch is CancellationError {
             status[item.id] = nil
-        } catch LLMError.notConfigured {
-            status[item.id] = nil
-            needsProvider.insert(item.id)
         } catch {
+            appendLog("识别失败：\(error.localizedDescription)", item)
             status[item.id] = .failed(error.localizedDescription)
         }
     }
@@ -117,40 +94,6 @@ final class SubtitlePipeline {
         for subtitle in [item.sourceEN, item.sourceZH, item.translationCacheURL] {
             try? fm.removeItem(at: subtitle)
         }
-    }
-
-    private func translate(_ item: LibraryItem) async throws {
-        status[item.id] = .translating(since: .now)
-        translationStage[item.id] = nil
-        stageDone[item.id] = 0
-        let id = item.id
-        defer {
-            translationStage[id] = nil
-            stageDone[id] = nil
-        }
-        do {
-            let report = try await Translator(config: AppSettings.llmConfig).translate(
-                sourceSRT: item.sourceSRT, outputEN: item.sourceEN, outputZH: item.sourceZH,
-                title: item.title, contextDir: item.folder,
-                cacheURL: item.translationCacheURL
-            ) { [weak self] done, total in
-                Task { @MainActor in self?.setStage(id, done, total) }
-            }
-            appendLog("翻译完成：\(report.cueCount) 条，\(report.batches) 批，\(report.untranslated) 条未翻译", item)
-            report.errors.forEach { appendLog("批次失败：\($0)", item) }
-            if report.untranslated > 0 { notice[id] = "\(report.untranslated) 条未翻译" }
-        } catch {
-            if !(error is CancellationError) { appendLog("翻译失败：\(error.localizedDescription)", item) }
-            throw error
-        }
-    }
-
-    private func setStage(_ id: UUID, _ done: Int, _ total: Int) {
-        guard case .translating? = status[id], done >= stageDone[id, default: 0] else { return }
-        let changed = done > stageDone[id, default: 0]
-        stageDone[id] = done
-        translationStage[id] = "翻译中 \(done)/\(total) 批"
-        if changed { library.revision += 1 }
     }
 
     private func appendLog(_ text: String, _ item: LibraryItem) {

@@ -3,11 +3,13 @@ import Foundation
 /// 按播放进度按需翻译会话：
 /// - 维护固定滑动预读窗口，优先翻译当前播放点所在批次并预读前方窗口；
 /// - 跳播时立即取消离开新窗口的在途任务，释放并发槽与 API 请求；
-/// - 每批完成后增量落盘 `translation-cache.json`，全片集齐后自动写出正式双语 SRT。
+/// - 完全译出的批次增量落盘 `translation-cache.json`，全片集齐后自动写出正式双语 SRT；
+/// - 含非 `discarded` 空译文的批次仅暂存内存用于展示，不落盘固化，留待冷却后重试。
 actor OnDemandTranslationSession {
     enum Event: Sendable {
         case windowUpdated(done: Int, total: Int, inFlight: [Int], primary: Int?)
-        case batchCompleted(index: Int, completed: [Int: CachedBatch], inFlight: [Int], primary: Int?, isComplete: Bool)
+        case batchUpdated(index: Int, displayBatches: [Int: CachedBatch], completedCount: Int,
+                          inFlight: [Int], primary: Int?, isComplete: Bool)
         case failed(message: String, isFatal: Bool, inFlight: [Int])
     }
 
@@ -32,6 +34,8 @@ actor OnDemandTranslationSession {
     private let onEvent: @Sendable (Event) -> Void
 
     private var completed: [Int: CachedBatch]
+    /// 存在漏译空条目的批次：仅供当前会话展示，不落盘、不计入完成数。
+    private var partialBatches: [Int: CachedBatch] = [:]
     private var inFlight: [Int: InFlightEntry] = [:]
     private var failedCooldownUntil: [Int: Date] = [:]
     private var lastPrimaryIndex: Int?
@@ -62,6 +66,10 @@ actor OnDemandTranslationSession {
     private var isComplete: Bool { plan.totalBatches > 0 && completed.count >= plan.totalBatches }
 
     func snapshot() -> [Int: CachedBatch] { completed }
+
+    private func mergedDisplayBatches() -> [Int: CachedBatch] {
+        partialBatches.merging(completed) { _, full in full }
+    }
 
     /// 同步播放时间（毫秒）：取消离开新窗口的在途批次，优先启动窗口内缺失批次。
     func ensurePlaybackTime(ms: Int, isSeek: Bool = false) {
@@ -153,7 +161,23 @@ actor OnDemandTranslationSession {
                 return
             }
 
+            // 存在非 discarded 空译文时：暂存内存供播放展示，但不落盘、不计入完成，冷却后可自动重试。
+            if result.cached.untranslated > 0 {
+                partialBatches[batch.index] = result.cached
+                failedCooldownUntil[batch.index] = Date().addingTimeInterval(retryCooldownSeconds)
+                onEvent(.batchUpdated(
+                    index: batch.index,
+                    displayBatches: mergedDisplayBatches(),
+                    completedCount: completed.count,
+                    inFlight: inFlight.keys.sorted(),
+                    primary: lastPrimaryIndex,
+                    isComplete: false
+                ))
+                return
+            }
+
             failedCooldownUntil.removeValue(forKey: batch.index)
+            partialBatches.removeValue(forKey: batch.index)
             completed[batch.index] = result.cached
             let complete = isComplete
 
@@ -168,9 +192,10 @@ actor OnDemandTranslationSession {
                 }
             }
 
-            onEvent(.batchCompleted(
+            onEvent(.batchUpdated(
                 index: batch.index,
-                completed: completed,
+                displayBatches: mergedDisplayBatches(),
+                completedCount: completed.count,
                 inFlight: inFlight.keys.sorted(),
                 primary: lastPrimaryIndex,
                 isComplete: complete

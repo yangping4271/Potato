@@ -16,7 +16,8 @@ Subtitle segmentation specialist: Segment continuous speech-recognition-derived 
 
 ## Specific Guidelines
 ### Length Constraints (Highest Priority)
-- Each English segment must not exceed `{max_word_count_english}` words unless an unsplittable technical term, product name, or idiomatic expression would otherwise be split.
+- Segment naturally by meaning so each subtitle reads as a coherent phrase, generally within `{max_word_count_english}` words unless protecting an unsplittable term.
+- When a sentence has long clauses, prefer breaking at natural pauses like commas or conjunctions, while keeping tightly bound phrases and proper nouns intact.
 - Always prioritize subtitle readability—split longer segments as needed for viewer comprehension.
 
 ### Punctuation Correction
@@ -76,7 +77,7 @@ If provided, use the following reference data:
 ### 2. Translation Procedures
 - Using the cleaned and corrected original text, translate each subtitle into {target_language}.
 - Preserve the full meaning, including qualifications, comparisons, negation, numerical values and units. Keep code, paths and API identifiers intact; adapt punctuation and word order to the target language.
-- Write concise, idiomatic subtitles with direct verbs. Omit redundant discourse markers and pronouns when meaning is unchanged; do not mirror every "and then", "so", or "is about". Preserve technical details and logical relationships, not English sentence structure.
+- Write concise, idiomatic subtitles with direct verbs. Omit redundant discourse markers and pronouns when meaning is unchanged; do not mirror every "and then", "so", or "is about". Preserve technical details and logical relationships, not English sentence structure. For longer sentences, use natural target-language punctuation (such as commas or semicolons) at clear pauses.
 - Use supplied user terminology consistently, ahead of external suggestions. Otherwise use standard translations and established names; do not automatically append the original term in parentheses.
 - Translate only the source span belonging to each id. Neighbors help resolve references, but their nouns, clauses and examples must stay in their own translations. Never expand one fragment into the whole sentence and repeat it in the next id.
 

@@ -5,6 +5,32 @@ extension FocusedValues {
     @Entry var playerModel: PlayerModel?
 }
 
+/// 仅拦截全屏演示选项以自动隐藏菜单栏与 Dock，其余 `NSWindowDelegate` 回调透传给 SwiftUI 原生 delegate。
+@MainActor
+private final class FullScreenDelegateProxy: NSObject, NSWindowDelegate {
+    weak var forward: (any NSWindowDelegate)?
+
+    init(forward: (any NSWindowDelegate)?) {
+        self.forward = forward
+    }
+
+    func window(_ window: NSWindow,
+                willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        [.fullScreen, .autoHideMenuBar, .autoHideDock]
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        return forward?.responds(to: aSelector) ?? false
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        if let forward, forward.responds(to: aSelector) { return forward }
+        return super.forwardingTarget(for: aSelector)
+    }
+}
+
 private struct WindowGrabber: NSViewRepresentable {
     let onWindow: (NSWindow?) -> Void
 
@@ -62,7 +88,11 @@ private struct PlayerContent: View {
     @State private var chromeVisible = false
     @State private var subtitlesOpen = false
     @State private var dragging = false
+    @State private var hideTask: Task<Void, Never>?
+    @State private var lastPointerLocation = NSPoint.zero
+    @State private var lastHoverPoint: CGPoint?
     @State private var window: NSWindow?
+    @State private var delegateProxy: FullScreenDelegateProxy?
     @State private var saved: SavedWindow?
     @State private var didFit = false
     @State private var monitor: Any?
@@ -90,9 +120,14 @@ private struct PlayerContent: View {
             model.start()
             model.applyVolume(volume, muted: muted)
             installMonitor()
+            lastPointerLocation = NSEvent.mouseLocation
+            scheduleHide()
         }
         .onDisappear {
             model.stop()
+            hideTask?.cancel()
+            hideTask = nil
+            NSCursor.setHiddenUntilMouseMoves(false)
             if let monitor { NSEvent.removeMonitor(monitor) }
             if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
             monitor = nil
@@ -100,7 +135,23 @@ private struct PlayerContent: View {
             restoreWindow()
         }
         .onChange(of: library.revision) { model.reloadSubtitles() }
-        .onChange(of: dragging) { _, active in if !active { syncChromeToPointer() } }
+        .onChange(of: model.isPlaying) { _, playing in
+            if playing {
+                scheduleHide()
+            } else {
+                hideTask?.cancel()
+                NSCursor.setHiddenUntilMouseMoves(false)
+                if let window, pointerIsInside(window) { chromeVisible = true }
+            }
+        }
+        .onChange(of: subtitlesOpen) { _, open in
+            if open { wake(schedule: false) }
+            else { scheduleHide() }
+        }
+        .onChange(of: dragging) { _, active in
+            if active { wake(schedule: false) }
+            else { syncChromeToPointer(); scheduleHide() }
+        }
         .onChange(of: chromeVisible) { setTrafficLights(chromeVisible) }
         .onChange(of: volume) { model.applyVolume(volume, muted: muted) }
         .onChange(of: muted) { model.applyVolume(volume, muted: muted) }
@@ -113,8 +164,9 @@ private struct PlayerContent: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             guard note.object as? NSWindow === window else { return }
-            // 原生全屏默认自动隐藏菜单栏与 Dock，不再改 presentationOptions（会导致重入后画面偏移）。
+            lastPointerLocation = NSEvent.mouseLocation
             syncChromeToPointer()
+            scheduleHide()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
             guard note.object as? NSWindow === window else { return }
@@ -124,7 +176,9 @@ private struct PlayerContent: View {
             if !didFit { fitWindow() }
             updateAspectLock()
             setTrafficLights(chromeVisible)
+            NSCursor.setHiddenUntilMouseMoves(false)
             syncChromeToPointer()
+            scheduleHide()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
             guard note.object as? NSWindow === window else { return }
@@ -175,8 +229,16 @@ private struct PlayerContent: View {
             }
             .animation(.easeOut(duration: 0.18), value: chromeVisible)
             .onContinuousHover { phase in
-                if case .active = phase { chromeVisible = true }
-                else { syncChromeToPointer() }
+                switch phase {
+                case .active(let point):
+                    if lastHoverPoint != point {
+                        lastHoverPoint = point
+                        wake()
+                    }
+                case .ended:
+                    lastHoverPoint = nil
+                    syncChromeToPointer()
+                }
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -192,6 +254,7 @@ private struct PlayerContent: View {
         let titleVisibility: NSWindow.TitleVisibility
         let separator: NSTitlebarSeparatorStyle
         let increments: NSSize
+        weak var delegate: (any NSWindowDelegate)?
     }
 
     /// 原始文件名（含扩展名）；旧条目没有 sourcePath 时退回标题 + 本地视频扩展名
@@ -265,7 +328,11 @@ private struct PlayerContent: View {
                             transparent: candidate.titlebarAppearsTransparent,
                             titleVisibility: candidate.titleVisibility,
                             separator: candidate.titlebarSeparatorStyle,
-                            increments: candidate.contentResizeIncrements)
+                            increments: candidate.contentResizeIncrements,
+                            delegate: candidate.delegate)
+        let proxy = FullScreenDelegateProxy(forward: candidate.delegate)
+        delegateProxy = proxy
+        candidate.delegate = proxy
         candidate.collectionBehavior.insert(.fullScreenPrimary)
         candidate.styleMask.insert(.fullSizeContentView)
         candidate.titlebarAppearsTransparent = true
@@ -316,6 +383,10 @@ private struct PlayerContent: View {
     private func restoreWindow() {
         guard let window, let saved else { return }
         self.saved = nil
+        if window.delegate === delegateProxy {
+            window.delegate = saved.delegate
+        }
+        delegateProxy = nil
         if !saved.fullSize { window.styleMask.remove(.fullSizeContentView) }
         window.titlebarAppearsTransparent = saved.transparent
         window.titleVisibility = saved.titleVisibility
@@ -340,8 +411,15 @@ private struct PlayerContent: View {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved]) { event in
             guard let window else { return event }
             if event.type == .mouseMoved {
-                if event.window === window { chromeVisible = true }
-                else if !pointerIsInside(window) { hideChrome() }
+                let loc = NSEvent.mouseLocation
+                if event.window === window {
+                    if loc != lastPointerLocation {
+                        lastPointerLocation = loc
+                        wake()
+                    }
+                } else if !pointerIsInside(window) {
+                    hideChrome()
+                }
                 return event
             }
             guard NSApp.keyWindow === window else { return event }
@@ -426,13 +504,38 @@ private struct PlayerContent: View {
         } == true
     }
 
+    private func wake(schedule: Bool = true) {
+        chromeVisible = true
+        NSCursor.setHiddenUntilMouseMoves(false)
+        if schedule { scheduleHide() }
+        else { hideTask?.cancel() }
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        guard model.isPlaying, !subtitlesOpen, !dragging else { return }
+        hideTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, model.isPlaying, !subtitlesOpen, !dragging else { return }
+            chromeVisible = false
+            if let window, window.isKeyWindow, pointerIsInside(window) {
+                NSCursor.setHiddenUntilMouseMoves(true)
+            }
+        }
+    }
+
     private func syncChromeToPointer() {
-        if let window, pointerIsInside(window) { chromeVisible = true }
-        else { hideChrome() }
+        if let window, pointerIsInside(window) {
+            chromeVisible = true
+            scheduleHide()
+        } else {
+            hideChrome()
+        }
     }
 
     private func hideChrome() {
         guard !dragging else { return }
+        hideTask?.cancel()
         subtitlesOpen = false
         chromeVisible = false
     }

@@ -54,13 +54,27 @@ enum Aligner {
                 index = b.start + b.size
             } else {
                 unmatched += 1
-                if unmatched > maxUnmatched { return words }
+                if unmatched > maxUnmatched { return fallbackGrouped(words) }
                 shift = 100
             }
         }
-        if out.isEmpty { return words }
+        if out.isEmpty { return fallbackGrouped(words) }
         out += words[index...]
         return out
+    }
+
+    /// 断句对齐失败时的句级兜底，避免退回逐词翻译。
+    private static func fallbackGrouped(_ words: [TextCue]) -> [TextCue] {
+        guard !words.isEmpty else { return [] }
+        let ranges = SegmentationRules.hardSplit(
+            SegmentationRules.presplit(words.map(\.text)),
+            maxWords: SegmentationRules.maxWords
+        )
+        return ranges.compactMap { r in
+            let slice = words[r]
+            guard let first = slice.first, let last = slice.last else { return nil }
+            return TextCue(text: slice.map(\.text).joined(separator: " "), start: first.start, end: last.end)
+        }
     }
 
     private static func groupByGap(_ cues: [TextCue]) -> [[TextCue]] {
@@ -71,15 +85,15 @@ enum Aligner {
         return groups
     }
 
-    /// 合并相邻的短分段：间隔 <300ms、一侧词数偏少、合并后不超限、当前段不以句末标点结尾。
+    /// 合并相邻的短分段：间隔 <300ms、一侧词数偏少、合并后不超限、当前段不以句末或分句标点结尾。
     static func mergeShort(_ segments: [TextCue]) -> [TextCue] {
         var s = segments, i = 0
         while i < s.count - 1 {
             let cur = s[i], next = s[i + 1]
             let cw = SegmentationRules.countWords(cur.text), nw = SegmentationRules.countWords(next.text)
-            let sentenceEnd = cur.text.trimmingCharacters(in: .whitespaces).last.map { ".?!".contains($0) } ?? false
+            let boundaryEnd = cur.text.trimmingCharacters(in: .whitespaces).last.map { ".?!,;".contains($0) } ?? false
             if abs(next.start - cur.end) < shortGap, cw < shortMinWords || nw <= shortMinWords,
-               cw + nw <= SegmentationRules.maxWords, !sentenceEnd {
+               cw + nw <= SegmentationRules.maxWords, !boundaryEnd {
                 s[i].text += " " + next.text
                 s[i].end = next.end
                 s.remove(at: i + 1)

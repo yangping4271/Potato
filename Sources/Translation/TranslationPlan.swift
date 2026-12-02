@@ -4,6 +4,10 @@ import Foundation
 struct PreparedBatch: Sendable, Equatable {
     let index: Int
     let words: [TextCue]
+    /// 源字幕为外挂句级时，记录落在本批内的原始 cue 结束时间（ms），供句内分屏吸附。
+    let cueBoundariesMs: [Int]
+    /// true 表示源本身是词级时间戳（如 Parakeet ASR，有真实词间停顿）；false 表示由句级插值拆词。
+    let isWordLevelSource: Bool
     /// 未翻译完成时展示给播放器的回退英文字幕（外挂句级保持原句，ASR 逐词自动拼句）。
     let fallbackCues: [Cue]
     let startMs: Int
@@ -61,6 +65,7 @@ enum TranslationPlanner {
         // - 外挂句级字幕：按原始条目中点时间归属到唯一批次，保证不重复不遗漏；
         // - ASR 逐词字幕：在批次内按规则拼成易读的句级字幕，避免逐词闪烁。
         var assignedFallback = [[Cue]](repeating: [], count: batchWordLists.count)
+        var assignedBoundaries = [[Int]](repeating: [], count: batchWordLists.count)
         if !wordLevel {
             for cue in parsed {
                 let mid = (cue.start + cue.end) / 2
@@ -71,6 +76,7 @@ enum TranslationPlanner {
                     end: Double(cue.end) / 1000,
                     text: cue.text
                 ))
+                assignedBoundaries[idx].append(cue.end)
             }
         } else {
             for (i, list) in batchWordLists.enumerated() {
@@ -82,6 +88,8 @@ enum TranslationPlanner {
             PreparedBatch(
                 index: index,
                 words: list,
+                cueBoundariesMs: assignedBoundaries[index],
+                isWordLevelSource: wordLevel,
                 fallbackCues: assignedFallback[index],
                 startMs: spans[index].start,
                 endMs: spans[index].end

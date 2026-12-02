@@ -93,11 +93,16 @@ enum SRTFile {
         return s.trimmingCharacters(in: .whitespaces)
     }
 
-    /// 译文：压缩空白、中英/数字间补空格、删行尾弱标点。
-    static func normalizeChinese(_ text: String) -> String {
+    /// 译文：压缩空白并补齐中英/数字间距（保留句内与行尾标点，供分屏复用）。
+    static func spacingChinese(_ text: String) -> String {
         var s = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         s = s.replacingOccurrences(of: "([\\u4e00-\\u9fff])([A-Za-z0-9])", with: "$1 $2", options: .regularExpression)
         s = s.replacingOccurrences(of: "([A-Za-z0-9])([\\u4e00-\\u9fff])", with: "$1 $2", options: .regularExpression)
-        return s.replacingOccurrences(of: "[，,、。．.；;：:]+$", with: "", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 译文：压缩空白、中英/数字间补空格、删行尾弱标点。
+    static func normalizeChinese(_ text: String) -> String {
+        spacingChinese(text).replacingOccurrences(of: "[，,、。．.；;：:]+$", with: "", options: .regularExpression)
     }
 }

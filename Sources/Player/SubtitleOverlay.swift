@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import NaturalLanguage
 import SwiftUI
 
 struct SubtitleOverlay: View {
@@ -85,7 +86,7 @@ struct SubtitleCaption: View {
             Text(SubtitleBalancer.balanced(text, font: nsFont, width: available))
                 .font(Font(nsFont as CTFont))
                 .foregroundStyle(style.color.color)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
                 .modifier(SubtitleOutline(enabled: appearance.background == .outline))
         }
@@ -106,35 +107,134 @@ private struct SubtitleOutline: ViewModifier {
     }
 }
 
-/// 在原本需要两行时，寻找能让两行都放得下的最窄宽度。
+/// 语义优先的两行换行：
+/// 单行放得下则不换行；需要折两行时，若标点后折行且两行比例不太悬殊，优先在标点后断开；
+/// 否则在词边界（英文空格、中文 NLTokenizer）中选最均衡位置，避免把词劈开。
 enum SubtitleBalancer {
     /// 预留的实际排版误差（SwiftUI 与 CoreText 度量的细微差别）
-    private static let slack: CGFloat = 2
+    private static let slack: CGFloat = 4
+    /// 标点折行时允许的最小短行占比（宽松区间，约 1:3 以内即可）
+    private static let minPunctuationBalanceRatio: CGFloat = 0.25
+
+    private static let breakPunctuation = Set<Character>(",，、。！？；：.!?;:—")
+    private static let noLeadingChars = Set<Character>(",，、。！？；：.?!;:)）】》」』”’\"%")
 
     static func balanced(_ text: String, font: NSFont, width availableWidth: CGFloat) -> String {
-        let width = availableWidth - slack
-        guard width > 0, !text.isEmpty, !text.contains(where: \.isNewline) else { return text }
-        let ns = text as NSString
-        let length = ns.length
-        let typesetter = CTTypesetterCreateWithAttributedString(
-            NSAttributedString(string: text, attributes: [.font: font]))
-        func fit(_ start: Int, _ w: CGFloat) -> Int { start + CTTypesetterSuggestLineBreak(typesetter, start, Double(w)) }
+        let maxLineWidth = availableWidth - slack
+        guard maxLineWidth > 0, !text.isEmpty, !text.contains(where: \.isNewline) else { return text }
+        guard lineWidth(text, font: font) > maxLineWidth else { return text }
 
-        guard fit(0, availableWidth) < length else { return text }
-        let firstAtMax = fit(0, width)
-        guard firstAtMax > 0, fit(firstAtMax, width) >= length else { return text }
-        // 二分：两行都放得下的最小宽度
-        var lo: CGFloat = 1, hi = width
-        while hi - lo > 0.5 {
-            let mid = (lo + hi) / 2
-            let b = fit(0, mid)
-            if b > 0, b < length, fit(b, mid) >= length { hi = mid } else { lo = mid }
+        if let byPunctuation = pickMostBalanced(
+            in: text,
+            breaks: punctuationBreaks(in: text),
+            font: font,
+            maxLineWidth: maxLineWidth,
+            minRatio: minPunctuationBalanceRatio
+        ) {
+            return byPunctuation
         }
-        let b = fit(0, hi)
-        guard b > 0, b < length else { return text }
-        let first = ns.substring(to: b).trimmingCharacters(in: .whitespaces)
-        let second = ns.substring(from: b).trimmingCharacters(in: .whitespaces)
-        guard !first.isEmpty, !second.isEmpty else { return text }
-        return first + "\n" + second
+
+        if let byWord = pickMostBalanced(
+            in: text,
+            breaks: wordBreaks(in: text),
+            font: font,
+            maxLineWidth: maxLineWidth,
+            minRatio: 0
+        ) {
+            return byWord
+        }
+
+        return text
+    }
+
+    private static func pickMostBalanced(in text: String,
+                                         breaks: [String.Index],
+                                         font: NSFont,
+                                         maxLineWidth: CGFloat,
+                                         minRatio: CGFloat) -> String? {
+        var best: String?
+        var bestDiff = CGFloat.infinity
+
+        for index in breaks {
+            let first = String(text[..<index]).trimmingCharacters(in: .whitespaces)
+            let second = String(text[index...]).trimmingCharacters(in: .whitespaces)
+            guard !first.isEmpty, !second.isEmpty else { continue }
+            if let lead = second.first, noLeadingChars.contains(lead) { continue }
+
+            let w1 = lineWidth(first, font: font)
+            let w2 = lineWidth(second, font: font)
+            guard w1 <= maxLineWidth, w2 <= maxLineWidth else { continue }
+
+            let total = max(w1 + w2, 1)
+            if minRatio > 0, min(w1, w2) / total < minRatio { continue }
+
+            let diff = abs(w1 - w2)
+            if diff < bestDiff {
+                bestDiff = diff
+                best = first + "\n" + second
+            }
+        }
+        return best
+    }
+
+    private static func punctuationBreaks(in text: String) -> [String.Index] {
+        var result: [String.Index] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            let next = text.index(after: idx)
+            if breakPunctuation.contains(ch), next < text.endIndex {
+                let insideDot = ch == "." && idx > text.startIndex
+                    && isAlphaNum(text[text.index(before: idx)]) && isAlphaNum(text[next])
+                let numericComma = ch == "," && idx > text.startIndex
+                    && text[text.index(before: idx)].isNumber && text[next].isNumber
+                if !insideDot && !numericComma {
+                    result.append(next)
+                }
+            }
+            idx = next
+        }
+        return result
+    }
+
+    private static func wordBreaks(in text: String) -> [String.Index] {
+        var set = Set<String.Index>()
+
+        // 英文/空白词边界
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx].isWhitespace {
+                set.insert(idx)
+            }
+            idx = text.index(after: idx)
+        }
+
+        // 中文自然分词边界
+        if containsCJK(text) {
+            let tokenizer = NLTokenizer(unit: .word)
+            tokenizer.string = text
+            tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+                if range.upperBound < text.endIndex {
+                    set.insert(range.upperBound)
+                }
+                return true
+            }
+        }
+
+        return set.sorted()
+    }
+
+    private static func lineWidth(_ text: String, font: NSFont) -> CGFloat {
+        let attr = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attr)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    private static func isAlphaNum(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber
+    }
+
+    private static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value) }
     }
 }

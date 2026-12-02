@@ -1,134 +1,72 @@
 import Foundation
 
-struct TranslationReport: Sendable {
-    var cueCount: Int
-    var untranslated: Int
-    var batches: Int
-    /// 批次级 API 失败的原因（去重）
-    var errors: [String]
-}
-
 struct BatchExecutionResult: Sendable {
     var cached: CachedBatch
     var error: String?
     var isFatal: Bool
 }
 
-/// 原生翻译入口：确定性分批 → 复用增量缓存 → 每批（LLM 断句 → 对齐 → 翻译）并发流水线 → 写出双语 SRT。
+/// 按需翻译执行核心：有标点源直通整句单次翻译，无标点长段按条件断句恢复，中文长句在句内按标点分屏并微延静音。
 struct Translator: Sendable {
     let config: LLMConfig
-
-    func translate(sourceSRT: URL,
-                   outputEN: URL,
-                   outputZH: URL,
-                   title: String,
-                   contextDir: URL,
-                   cacheURL: URL? = nil,
-                   clientOverride: (any LLMChatClient)? = nil,
-                   progress: @escaping @Sendable (_ done: Int, _ total: Int) -> Void) async throws -> TranslationReport {
-        let client: any LLMChatClient = try clientOverride ?? LLMClient(config)
-        let plan = try TranslationPlanner.prepare(from: sourceSRT)
-
-        var completed: [Int: CachedBatch] = if let cacheURL {
-            TranslationCache.load(from: cacheURL, matching: plan)
-        } else {
-            [:]
-        }
-
-        let batchTranslator = BatchTranslator(
-            llm: client,
-            terminology: .load(local: contextDir.appending(path: "terminology.txt")),
-            context: Self.context(title: title, dir: contextDir)
-        )
-        let total = plan.totalBatches
-        let initialDone = completed.count
-        progress(initialDone, total)
-
-        let pendingBatches = plan.batches.filter { completed[$0.index] == nil }
-        var fallbackResults: [Int: CachedBatch] = [:]
-        var errors: [String] = []
-
-        try await withThrowingTaskGroup(of: (Int, BatchExecutionResult).self) { group in
-            for batch in pendingBatches {
-                group.addTask {
-                    let result = try await Self.executeBatch(
-                        batch,
-                        client: client,
-                        batchTranslator: batchTranslator
-                    )
-                    return (batch.index, result)
-                }
-            }
-            var done = initialDone
-            for try await (index, result) in group {
-                if let err = result.error {
-                    if !errors.contains(err) { errors.append(err) }
-                    // 批次 API 彻底失败时不写入缓存，留待下次重翻；本次输出仍保留原文占位。
-                    fallbackResults[index] = result.cached
-                } else {
-                    completed[index] = result.cached
-                    if let cacheURL {
-                        try? TranslationCache.save(batches: completed, plan: plan, to: cacheURL)
-                    }
-                }
-                done += 1
-                progress(done, total)
-            }
-        }
-
-        try Task.checkCancellation()
-        let merged = completed.merging(fallbackResults) { existing, _ in existing }
-        let aggregated = TranslationPlanner.aggregateAll(plan: plan, completedBatches: merged)
-        try SRTFile.write(aggregated.en, to: outputEN)
-        try SRTFile.write(aggregated.zh, to: outputZH)
-        if let cacheURL, errors.isEmpty {
-            TranslationCache.clear(at: cacheURL)
-        }
-        return TranslationReport(
-            cueCount: aggregated.en.count,
-            untranslated: aggregated.untranslated,
-            batches: total,
-            errors: errors
-        )
-    }
 
     /// 发一个极短请求验证配置；失败时抛出错误。
     func testConnection() async throws {
         _ = try await LLMClient(config).chat([("user", "Reply with OK.")], temperature: 0, timeout: 30)
     }
 
-    // MARK: 单批执行（完整翻译与按需翻译共用）
-
     static func executeBatch(_ batch: PreparedBatch,
                              client: any LLMChatClient,
                              batchTranslator: BatchTranslator) async throws -> BatchExecutionResult {
         try Task.checkCancellation()
-        let segments = try await segment(batch.words, client)
+
+        let prepared = SentenceSplitter.prepareSentences(for: batch)
+        let sentences: [SourceSentence]
+        if prepared.needsLLMSplit {
+            let aligned = try await segment(batch.words, client)
+            sentences = SentenceSplitter.fromAlignedCues(aligned, batch: batch)
+        } else {
+            sentences = prepared.sentences
+        }
+
         try Task.checkCancellation()
-        let (items, error, isFatal) = try await batchTranslator.run(segments.map(\.text))
+        guard !sentences.isEmpty else {
+            return BatchExecutionResult(cached: CachedBatch(en: [], zh: [], untranslated: 0), error: nil, isFatal: false)
+        }
+
+        let (items, error, isFatal) = try await batchTranslator.run(sentences.map(\.text))
         try Task.checkCancellation()
 
         var en: [TextCue] = []
         var zh: [TextCue] = []
         var untranslated = 0
-        for (seg, item) in zip(segments, items) where !item.discarded {
+        for (sentence, item) in zip(sentences, items) where !item.discarded {
             var english = SRTFile.normalizeEnglish(item.optimized)
-            if english.isEmpty { english = SRTFile.normalizeEnglish(seg.text) }
-            let chinese = SRTFile.normalizeChinese(item.translation)
-            if chinese.isEmpty { untranslated += 1 }
-            en.append(TextCue(text: english, start: seg.start, end: seg.end))
-            zh.append(TextCue(text: chinese, start: seg.start, end: seg.end))
+            if english.isEmpty { english = SRTFile.normalizeEnglish(sentence.text) }
+
+            let rawChinese = item.translation.trimmingCharacters(in: .whitespacesAndNewlines)
+            let zhScreens: [TextCue]
+            if rawChinese.isEmpty {
+                untranslated += 1
+                zhScreens = []
+            } else {
+                zhScreens = SentenceSplitter.splitChineseForDisplay(rawChinese, sentence: sentence)
+                zh.append(contentsOf: zhScreens)
+            }
+            en.append(contentsOf: SentenceSplitter.splitEnglishForDisplay(english, sentence: sentence, zhScreens: zhScreens))
         }
+
+        let adjustedZH = SentenceSplitter.extendIntoSilence(zh, batchEndMs: batch.endMs)
         return BatchExecutionResult(
-            cached: CachedBatch(en: en, zh: zh, untranslated: untranslated),
+            cached: CachedBatch(en: en, zh: adjustedZH, untranslated: untranslated),
             error: error,
             isFatal: isFatal
         )
     }
 
-    // MARK: 断句
+    // MARK: 无标点源回退断句
 
-    /// LLM 断句 + 本地后处理 + 时间戳对齐 + 合并短段。LLM 失败时降级为纯规则断句。
+    /// 仅在批内存在超长无标点段落时触发：LLM 断句 + 本地后处理 + 时间戳对齐 + 合并短段。
     static func segment(_ words: [TextCue], _ client: any LLMChatClient) async throws -> [TextCue] {
         let text = words.map(\.text).joined(separator: " ")
         var sentences = [text]

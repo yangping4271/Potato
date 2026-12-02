@@ -287,8 +287,8 @@ private struct MovieItemView: View {
         .contextMenu {
             let state = library.state(of: item)
             Button("播放") { navigation.play(item.id) }
-            Button(state.isPartial ? "补全双语字幕" : "生成双语字幕") { pipeline.request(item, .translate) }
-                .disabled(pipeline.isBusy(item.id) || state == .bilingual)
+            Button(state == .none ? "识别字幕" : "重新识别字幕") { pipeline.requestRecognition(item) }
+                .disabled(pipeline.isBusy(item.id))
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.folder]) }
             Divider()
             Button("从资料库移除…", role: .destructive, action: onDelete)

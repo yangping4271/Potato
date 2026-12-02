@@ -47,7 +47,17 @@ final class PlayerModel {
         player = AVPlayer(url: item.videoURL)
     }
 
-    private var base: [Cue] { original.isEmpty ? translation : original }
+    /// 导航基准轨道：仅译文模式下按中文轨跳转，其他模式按英文轨（无英文时退回中文轨）。
+    static func navigationCues(mode: SubtitleMode, original: [Cue], translation: [Cue]) -> [Cue] {
+        if mode == .translation, !translation.isEmpty { return translation }
+        return original.isEmpty ? translation : original
+    }
+
+    private var base: [Cue] {
+        let mode = UserDefaults.standard.string(forKey: AppSettings.Key.subtitleMode)
+            .flatMap(SubtitleMode.init(rawValue:)) ?? .bilingual
+        return Self.navigationCues(mode: mode, original: original, translation: translation)
+    }
 
     var isOnDemandFollowing: Bool {
         if case .following = onDemandState { return true }
@@ -149,9 +159,7 @@ final class PlayerModel {
 
             if pendingOnDemandAfterASR, !pipeline.isBusy(item.id) {
                 pendingOnDemandAfterASR = false
-                if AppSettings.translationMode == .onDemand {
-                    startOnDemandFollow(explicit: false)
-                }
+                startOnDemandFollow(explicit: false)
             }
             return
         }
@@ -167,7 +175,7 @@ final class PlayerModel {
         tick(currentTime)
     }
 
-    // MARK: 按需 / 完整翻译控制
+    // MARK: 按需翻译控制
 
     func startOnDemandFollow(explicit: Bool) {
         if hasFullTranslation {
@@ -180,19 +188,14 @@ final class PlayerModel {
             guard explicit || ModelStore.shared.state == .ready else { return }
             pendingOnDemandAfterASR = true
             if !pipeline.isBusy(item.id) {
-                pipeline.request(item, .recognize)
+                pipeline.requestRecognition(item)
             }
             return
         }
 
         if pipeline.isBusy(item.id) {
-            if case .translating? = pipeline.status[item.id] {
-                guard explicit else { return }
-                pipeline.cancel(item.id)
-            } else {
-                pendingOnDemandAfterASR = true
-                return
-            }
+            pendingOnDemandAfterASR = true
+            return
         }
 
         if translationPlan == nil {
@@ -260,20 +263,16 @@ final class PlayerModel {
         }
     }
 
-    func startFullTranslation() {
-        pendingOnDemandAfterASR = false
-        disposeSession()
-        lastOnDemandError = nil
-        pipeline.request(item, .translate)
+    func setTranslationTrigger(_ trigger: TranslationTrigger) {
+        AppSettings.translationTrigger = trigger
+        guard trigger == .autoOnPlay, !hasFullTranslation, !isOnDemandFollowing else { return }
+        handleAutoStartIfNeeded()
     }
 
-    func retranslate(mode: TranslationMode = AppSettings.translationMode) {
+    func retranslate() {
         pendingOnDemandAfterASR = false
         disposeSession()
         lastOnDemandError = nil
-        if pipeline.isBusy(item.id) {
-            pipeline.cancel(item.id)
-        }
         let fm = FileManager.default
         for url in [item.sourceEN, item.sourceZH, item.translationCacheURL] {
             try? fm.removeItem(at: url)
@@ -283,40 +282,7 @@ final class PlayerModel {
         onDemandState = .idle
         library.revision += 1
         reloadSubtitles()
-        switch mode {
-        case .onDemand:
-            startOnDemandFollow(explicit: true)
-        case .full:
-            pipeline.request(item, .translate)
-        }
-    }
-
-    func switchTranslationMode(to mode: TranslationMode) {
-        AppSettings.translationMode = mode
-        guard !hasFullTranslation else { return }
-        switch mode {
-        case .onDemand:
-            if case .translating? = pipeline.status[item.id] {
-                pipeline.cancel(item.id)
-                reloadSubtitles()
-                startOnDemandFollow(explicit: true)
-            } else if pipeline.isBusy(item.id) {
-                pendingOnDemandAfterASR = true
-            } else if AppSettings.translationTrigger == .autoOnPlay,
-                      FileManager.default.fileExists(atPath: item.sourceSRT.path),
-                      AppSettings.llmConfig.isConfigured {
-                startOnDemandFollow(explicit: false)
-            }
-        case .full:
-            let wasActive = isOnDemandFollowing || pendingOnDemandAfterASR
-            pendingOnDemandAfterASR = false
-            disposeSession()
-            if wasActive {
-                pipeline.request(item, .translate)
-            } else if let plan = translationPlan, !completedBatches.isEmpty {
-                onDemandState = .paused(done: completedBatches.count, total: plan.totalBatches)
-            }
-        }
+        startOnDemandFollow(explicit: true)
     }
 
     // MARK: 播放控制
@@ -383,28 +349,16 @@ final class PlayerModel {
 
     private func handleAutoStartIfNeeded() {
         guard AppSettings.translationTrigger == .autoOnPlay, !hasFullTranslation, !pipeline.isBusy(item.id) else { return }
-        let mode = AppSettings.translationMode
         let hasSource = FileManager.default.fileExists(atPath: item.sourceSRT.path)
-        let llmReady = AppSettings.llmConfig.isConfigured
 
         if hasSource {
-            guard llmReady else { return }
-            switch mode {
-            case .onDemand:
-                startOnDemandFollow(explicit: false)
-            case .full:
-                pipeline.enqueue(item, .translate)
-            }
+            guard AppSettings.llmConfig.isConfigured else { return }
+            startOnDemandFollow(explicit: false)
         } else {
-            // 方案 B1：无字幕视频仅在本地 ASR 模型已就绪时静默开始整片识别，未下载时不打扰用户。
+            // 无字幕视频仅在本地 ASR 模型已就绪时静默开始识别，完成后自动进入按需翻译。
             guard ModelStore.shared.state == .ready else { return }
-            switch mode {
-            case .onDemand:
-                pendingOnDemandAfterASR = true
-                pipeline.enqueue(item, .recognize)
-            case .full:
-                pipeline.enqueue(item, llmReady ? .translate : .recognize)
-            }
+            pendingOnDemandAfterASR = true
+            pipeline.enqueueRecognition(item)
         }
     }
 
@@ -413,9 +367,12 @@ final class PlayerModel {
         switch event {
         case .windowUpdated(let done, let total, let inFlight, let primary):
             onDemandState = .following(done: done, total: total, inFlight: inFlight, primary: primary)
-        case .batchCompleted(_, let completed, let inFlight, let primary, let isComplete):
-            completedBatches = completed
-            didSavePartialCache = true
+        case .batchUpdated(_, let displayBatches, let completedCount, let inFlight, let primary, let isComplete):
+            let previousCompleted = completedBatches.count
+            if completedCount > previousCompleted {
+                didSavePartialCache = true
+            }
+            completedBatches = displayBatches.filter { $0.value.untranslated == 0 }
             lastOnDemandError = nil
             if isComplete {
                 disposeSession()
@@ -425,11 +382,11 @@ final class PlayerModel {
                 library.revision += 1
                 reloadSubtitles()
             } else if let plan = translationPlan {
-                let composed = TranslationPlanner.compose(plan: plan, completedBatches: completed)
+                let composed = TranslationPlanner.compose(plan: plan, completedBatches: displayBatches)
                 original = composed.original
                 translation = composed.translation
-                cachedProgress = (completed.count, plan.totalBatches)
-                onDemandState = .following(done: completed.count, total: plan.totalBatches, inFlight: inFlight, primary: primary)
+                cachedProgress = completedCount > 0 ? (completedCount, plan.totalBatches) : nil
+                onDemandState = .following(done: completedCount, total: plan.totalBatches, inFlight: inFlight, primary: primary)
                 tick(currentTime)
             }
         case .failed(let message, let isFatal, let inFlight):

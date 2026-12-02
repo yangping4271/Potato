@@ -25,61 +25,41 @@ struct ChipPicker<T: Hashable>: View {
     }
 }
 
-struct PipelineStatusView: View {
+private struct PipelineStatusView: View {
     let item: LibraryItem
-    var compact = false
-    var onNavigate: () -> Void = {}
     @Environment(SubtitlePipeline.self) private var pipeline
-    @Environment(LibraryNavigation.self) private var navigation
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if pipeline.needsProvider.contains(item.id) {
-                Label("英文字幕已生成，设置 AI 供应商后可翻译", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Color.warning)
-                Button("打开 AI 设置") {
-                    onNavigate()
-                    navigation.openSettings(.providers, using: openWindow)
+            switch pipeline.status[item.id] {
+            case .queued?: active("等待识别", since: nil)
+            case .downloadingModel?:
+                if case .downloading(let done, let total) = ModelStore.shared.state {
+                    active("模型 \(done)/\(total)", since: nil)
+                } else { active("下载模型", since: nil) }
+            case .recognizing(let since, let progress)?:
+                active(progress.map { "识别 \(Int($0 * 100))%" } ?? "识别中", since: since)
+            case .failed(let message)?:
+                Label(failureText(message), systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Color.error).lineLimit(2)
+                HStack {
+                    Button("重试") { pipeline.requestRecognition(item) }
+                    Button("查看日志") { NSWorkspace.shared.open(item.logURL) }
                 }
-            } else if let notice = pipeline.notice[item.id] {
-                Label(notice, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Color.warning)
-            } else {
-                switch pipeline.status[item.id] {
-                case .queued?: active("等待中", since: nil)
-                case .downloadingModel?:
-                    if case .downloading(let done, let total) = ModelStore.shared.state {
-                        active("模型 \(done)/\(total)", since: nil)
-                    } else { active("下载模型", since: nil) }
-                case .recognizing(let since, let progress)?:
-                    active(progress.map { "识别 \(Int($0 * 100))%" } ?? "识别中", since: since)
-                case .translating(let since)?:
-                    active(pipeline.translationStage[item.id] ?? "翻译中", since: since)
-                case .failed(let message)?:
-                    Label(compact ? "生成失败" : failureText(message), systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color.error).lineLimit(2)
-                    if !compact {
-                        HStack {
-                            Button("重试") { pipeline.request(item, .translate) }
-                            Button("查看日志") { NSWorkspace.shared.open(item.logURL) }
-                        }
-                    }
-                case nil:
-                    switch item.subtitleState {
-                    case .bilingual:
-                        Label("双语字幕", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(Color.success)
-                    case .partial(let done, let total):
-                        Label("已翻译 \(done)/\(total) 批", systemImage: "captions.bubble.fill")
-                            .foregroundStyle(Color.info)
-                    case .original:
-                        Label("仅原文", systemImage: "captions.bubble")
-                            .foregroundStyle(Color.controlTextSecondary)
-                    case .none:
-                        Label("无字幕", systemImage: "captions.bubble")
-                            .foregroundStyle(Color.controlTextSecondary)
-                    }
+            case nil:
+                switch item.subtitleState {
+                case .bilingual:
+                    Label("双语字幕", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(Color.success)
+                case .partial(let done, let total):
+                    Label("已缓存 \(done)/\(total) 批", systemImage: "captions.bubble.fill")
+                        .foregroundStyle(Color.info)
+                case .original:
+                    Label("仅原文", systemImage: "captions.bubble")
+                        .foregroundStyle(Color.controlTextSecondary)
+                case .none:
+                    Label("无字幕", systemImage: "captions.bubble")
+                        .foregroundStyle(Color.controlTextSecondary)
                 }
             }
         }
@@ -95,16 +75,14 @@ struct PipelineStatusView: View {
                 }
             } else { Text(title) }
             Spacer()
-            if !compact { Button("取消") { pipeline.cancel(item.id) } }
+            Button("取消") { pipeline.cancel(item.id) }
         }
         .foregroundStyle(Color.info)
     }
 
     private func failureText(_ raw: String) -> String {
         let text = raw.lowercased()
-        if text.contains("401") || text.contains("403") || text.contains("api key") { return "供应商拒绝了请求，请检查 API Key 和模型权限。" }
         if text.contains("download") || text.contains("网络") { return "模型下载失败，请检查网络后重试。" }
-        if item.originalURL != nil { return "翻译未完成，英文字幕已保留。" }
         return "无法识别此视频的音频，你仍可继续播放。"
     }
 }
@@ -116,7 +94,7 @@ struct SubtitleMenu: View {
     @Environment(LibraryNavigation.self) private var navigation
     @Environment(\.openWindow) private var openWindow
     @AppStorage(AppSettings.Key.subtitleMode) private var mode = SubtitleMode.bilingual
-    @AppStorage(AppSettings.Key.translationMode) private var translationMode = TranslationMode.onDemand
+    @AppStorage(AppSettings.Key.translationTrigger) private var trigger = TranslationTrigger.autoOnPlay
 
     var body: some View {
         let item = model.item
@@ -148,19 +126,19 @@ struct SubtitleMenu: View {
                 }
             }
             divider
-            section("字幕翻译") {
+            section("按需翻译") {
                 HStack(spacing: 8) {
-                    Text("方式").foregroundStyle(Color.controlTextSecondary)
+                    Text("触发").foregroundStyle(Color.controlTextSecondary)
                     ChipPicker(
                         selection: Binding(
-                            get: { translationMode },
-                            set: { newMode in
-                                translationMode = newMode
-                                model.switchTranslationMode(to: newMode)
+                            get: { trigger },
+                            set: { next in
+                                trigger = next
+                                model.setTranslationTrigger(next)
                             }
                         ),
-                        options: TranslationMode.allCases,
-                        label: \.label
+                        options: TranslationTrigger.allCases,
+                        label: { $0 == .autoOnPlay ? "自动" : "手动" }
                     )
                 }
                 statusBlock(item: item, busy: busy)
@@ -176,8 +154,8 @@ struct SubtitleMenu: View {
 
     @ViewBuilder
     private func statusBlock(item: LibraryItem, busy: Bool) -> some View {
-        if busy || pipeline.needsProvider.contains(item.id) || pipeline.status[item.id] != nil {
-            PipelineStatusView(item: item, onNavigate: onClose)
+        if busy || pipeline.status[item.id] != nil {
+            PipelineStatusView(item: item)
         } else {
             switch model.onDemandState {
             case .following(let done, let total, let inFlight, _):
@@ -211,10 +189,10 @@ struct SubtitleMenu: View {
                     }
                 }
             case .paused(let done, let total):
-                Label("已缓存 \(done)/\(total) 批（未全部翻完）", systemImage: "captions.bubble.fill")
+                Label("已缓存 \(done)/\(total) 批", systemImage: "captions.bubble.fill")
                     .foregroundStyle(Color.info)
             case .completed, .idle:
-                PipelineStatusView(item: item, onNavigate: onClose)
+                PipelineStatusView(item: item)
             }
         }
     }
@@ -222,12 +200,8 @@ struct SubtitleMenu: View {
     @ViewBuilder
     private func actionButtons(item: LibraryItem, hasOriginal: Bool, busy: Bool) -> some View {
         if !hasOriginal {
-            Button(translationMode == .onDemand ? "识别并按需翻译" : "生成双语字幕") {
-                if translationMode == .onDemand {
-                    model.startOnDemandFollow(explicit: true)
-                } else {
-                    model.startFullTranslation()
-                }
+            Button("识别并开始翻译") {
+                model.startOnDemandFollow(explicit: true)
             }
             .buttonStyle(.borderedProminent)
             .disabled(busy)
@@ -235,33 +209,26 @@ struct SubtitleMenu: View {
             HStack {
                 Button("重新识别") {
                     model.pauseOnDemandFollow()
-                    pipeline.request(item, .recognize)
+                    pipeline.requestRecognition(item)
                 }
-                Button("重新翻译") { model.retranslate(mode: translationMode) }
+                Button("重新翻译") { model.retranslate() }
             }
             .disabled(busy)
         } else {
             let hasCache = model.cachedProgress != nil
             HStack {
-                if translationMode == .onDemand {
-                    if !model.isOnDemandFollowing {
-                        Button(hasCache ? "继续按需翻译" : "按需翻译") {
-                            model.startOnDemandFollow(explicit: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button(hasCache ? "补全整片" : "完整翻译") {
-                        model.startFullTranslation()
-                    }
-                } else {
-                    Button(hasCache ? "补全整片翻译" : "完整翻译") {
-                        model.startFullTranslation()
+                if !model.isOnDemandFollowing {
+                    Button(hasCache ? "继续按需翻译" : "开始按需翻译") {
+                        model.startOnDemandFollow(explicit: true)
                     }
                     .buttonStyle(.borderedProminent)
                 }
                 Button("重新识别") {
                     model.pauseOnDemandFollow()
-                    pipeline.request(item, .recognize)
+                    pipeline.requestRecognition(item)
+                }
+                if hasCache {
+                    Button("重新翻译") { model.retranslate() }
                 }
             }
             .disabled(busy)
