@@ -9,6 +9,18 @@ struct LLMConfig: Sendable {
     var concurrency: Int
     var proxy: String
     var thinking: ThinkingLevel
+
+    var isConfigured: Bool {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmedBase.isEmpty,
+              !model.trimmingCharacters(in: .whitespaces).isEmpty,
+              (provider == .custom || !apiKey.isEmpty),
+              let url = URL(string: trimmedBase),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil
+        else { return false }
+        return true
+    }
 }
 
 enum LLMError: LocalizedError {
@@ -25,45 +37,107 @@ enum LLMError: LocalizedError {
         case .truncated: "模型输出被截断"
         }
     }
+
+    /// 鉴权、配额或配置类致命错误，遇到时应暂停自动跟随避免持续撞墙。
+    var isFatalForAutoFollow: Bool {
+        switch self {
+        case .notConfigured: true
+        case .http(let status, _): status == 401 || status == 403
+        case .emptyContent, .truncated: false
+        }
+    }
 }
 
-enum ResponseFormat { case none, jsonSchema, jsonObject }
+enum ResponseFormat: Sendable { case none, jsonSchema, jsonObject }
 
-/// 非流式聊天客户端，并发由 `Limiter` 限制。
-final class LLMClient: Sendable {
-    private actor Limiter {
-        private var available: Int
-        private var waiters: [CheckedContinuation<Void, Never>] = []
-        init(_ n: Int) { available = max(1, n) }
-        func acquire() async {
-            if available > 0 { available -= 1 } else { await withCheckedContinuation { waiters.append($0) } }
+protocol LLMChatClient: Sendable {
+    var translationFormat: ResponseFormat { get }
+    func chat(_ messages: [(role: String, content: String)], temperature: Double, format: ResponseFormat,
+              timeout: TimeInterval) async throws -> (content: String, finishReason: String?)
+}
+
+extension LLMChatClient {
+    func chat(_ messages: [(role: String, content: String)], temperature: Double, format: ResponseFormat = .none,
+              timeout: TimeInterval = 80) async throws -> (content: String, finishReason: String?) {
+        try await chat(messages, temperature: temperature, format: format, timeout: timeout)
+    }
+}
+
+/// 支持 Swift Task 取消的异步并发限流器：等待中取消会立刻释放排队项并抛出 CancellationError。
+actor AsyncLimiter {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var available: Int
+    private var waiters: [Waiter] = []
+
+    init(_ limit: Int) {
+        available = max(1, limit)
+    }
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if available > 0 {
+            available -= 1
+            return
         }
-        func release() {
-            if waiters.isEmpty { available += 1 } else { waiters.removeFirst().resume() }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if available > 0 {
+                    available -= 1
+                    cont.resume()
+                    return
+                }
+                waiters.append(Waiter(id: id, continuation: cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
         }
     }
 
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            available += 1
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: idx)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+}
+
+/// 非流式聊天客户端，并发由 `AsyncLimiter` 限制。
+final class LLMClient: LLMChatClient, Sendable {
     let settings: LLMConfig
     private let base: URL
     private let endpoint: URL
     private let host: String
     private let session: URLSession
-    private let limiter: Limiter
+    private let limiter: AsyncLimiter
     private let sessionID = "potato-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private let formatUnsupported = Mutex(false)
 
     init(_ settings: LLMConfig) throws {
-        guard !settings.baseURL.trimmingCharacters(in: .whitespaces).isEmpty,
-              !settings.model.trimmingCharacters(in: .whitespaces).isEmpty,
-              (settings.provider == .custom || !settings.apiKey.isEmpty),
-              let base = URL(string: settings.baseURL.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))),
-              ["http", "https"].contains(base.scheme?.lowercased() ?? ""), base.host != nil
+        guard settings.isConfigured,
+              let base = URL(string: settings.baseURL.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         else { throw LLMError.notConfigured }
         self.settings = settings
         self.base = base
         endpoint = base.appending(path: settings.provider.protocolKind == .anthropicMessages ? "v1/messages" : "chat/completions")
         host = (base.host ?? "").lowercased()
-        limiter = Limiter(settings.concurrency)
+        limiter = AsyncLimiter(settings.concurrency)
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 300
@@ -181,9 +255,14 @@ final class LLMClient: Sendable {
         var delay = 0.5
         var attempt = 0
         while true {
-            await limiter.acquire()
+            try await limiter.acquire()
             let result: Result<(Data, URLResponse), Error>
-            do { result = .success(try await session.data(for: request)) } catch { result = .failure(error) }
+            do {
+                try Task.checkCancellation()
+                result = .success(try await session.data(for: request))
+            } catch {
+                result = .failure(error)
+            }
             await limiter.release()
             try Task.checkCancellation()
 

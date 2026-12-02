@@ -3,7 +3,7 @@ import Observation
 
 @MainActor @Observable
 final class SubtitlePipeline {
-    enum Kind { case recognize, translate }
+    enum Kind: Equatable { case recognize, translate }
 
     enum Status: Equatable {
         case queued
@@ -113,8 +113,8 @@ final class SubtitlePipeline {
         }
         try Task.checkCancellation()
         try Data(contentsOf: tmp).write(to: item.sourceSRT, options: .atomic)
-        // 原文替换成功后，旧译文与断句结果才失效。
-        for subtitle in [item.sourceEN, item.sourceZH] {
+        // 原文替换成功后，旧译文、断句结果与按需翻译缓存一并失效。
+        for subtitle in [item.sourceEN, item.sourceZH, item.translationCacheURL] {
             try? fm.removeItem(at: subtitle)
         }
     }
@@ -131,9 +131,9 @@ final class SubtitlePipeline {
         do {
             let report = try await Translator(config: AppSettings.llmConfig).translate(
                 sourceSRT: item.sourceSRT, outputEN: item.sourceEN, outputZH: item.sourceZH,
-                title: item.title, contextDir: item.folder
-            ) { [weak self] p in
-                guard case .translating(let done, let total) = p else { return }
+                title: item.title, contextDir: item.folder,
+                cacheURL: item.translationCacheURL
+            ) { [weak self] done, total in
                 Task { @MainActor in self?.setStage(id, done, total) }
             }
             appendLog("翻译完成：\(report.cueCount) 条，\(report.batches) 批，\(report.untranslated) 条未翻译", item)
@@ -147,8 +147,10 @@ final class SubtitlePipeline {
 
     private func setStage(_ id: UUID, _ done: Int, _ total: Int) {
         guard case .translating? = status[id], done >= stageDone[id, default: 0] else { return }
+        let changed = done > stageDone[id, default: 0]
         stageDone[id] = done
         translationStage[id] = "翻译中 \(done)/\(total) 批"
+        if changed { library.revision += 1 }
     }
 
     private func appendLog(_ text: String, _ item: LibraryItem) {

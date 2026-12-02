@@ -12,27 +12,29 @@ struct TranslationItem: Sendable {
 
 /// 一个翻译批次：批量翻译 → 失败项批量重试 1 次 → 单条降级 2 次（移植自 translation_execution.py / translation_retry.py）。
 struct BatchTranslator: Sendable {
-    let llm: LLMClient
+    let llm: any LLMChatClient
     let terminology: Terminology
     let context: String
 
     /// 某次 API 调用彻底失败时，error 非 nil，剩余失败项保留原文、译文为空。
-    func run(_ texts: [String]) async throws -> (items: [TranslationItem], error: String?) {
+    func run(_ texts: [String]) async throws -> (items: [TranslationItem], error: String?, isFatal: Bool) {
         let pairs = texts.enumerated().map { (id: $0.offset + 1, text: $0.element) }
         var items: [TranslationItem]
         do { items = try await request(pairs) } catch {
             try Self.rethrowCancellation(error)
-            return (pairs.map { Self.placeholder($0.id, $0.text) }, error.localizedDescription)
+            let fatal = (error as? LLMError)?.isFatalForAutoFollow == true
+            return (pairs.map { Self.placeholder($0.id, $0.text) }, error.localizedDescription, fatal)
         }
 
         var failed = items.filter(\.failed)
-        if failed.isEmpty { return (items, nil) }
+        if failed.isEmpty { return (items, nil, false) }
         do {
             let retried = try await request(failed.map { (id: $0.id, text: $0.original) })
             for r in retried where !r.failed { items[r.id - 1] = r }
         } catch {
             try Self.rethrowCancellation(error)
-            return (items, error.localizedDescription)
+            let fatal = (error as? LLMError)?.isFatalForAutoFollow == true
+            return (items, error.localizedDescription, fatal)
         }
 
         failed = items.filter(\.failed)
@@ -41,7 +43,7 @@ struct BatchTranslator: Sendable {
             for await s in group { if let s { items[s.id - 1] = s } }
         }
         try Task.checkCancellation()
-        return (items, nil)
+        return (items, nil, false)
     }
 
     private static func rethrowCancellation(_ error: Error) throws {
@@ -97,6 +99,7 @@ struct BatchTranslator: Sendable {
             .replacingOccurrences(of: "{terminology}", with: terminology.prompt(for: text))
         let user = "<subtitles>\(text)</subtitles>" + (context.isEmpty ? "" : "\n<reference>\(context)</reference>")
         for _ in 0..<2 {
+            if Task.isCancelled { return nil }
             do {
                 let (content, finish) = try await llm.chat([("system", system), ("user", user)], temperature: 0.7)
                 if finish == "length" { continue }

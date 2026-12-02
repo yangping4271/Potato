@@ -339,9 +339,29 @@ final class TerminologyDocument {
 
 private struct TranslationSettings: View {
     @Bindable private var doc = TerminologyDocument.shared
+    @AppStorage(AppSettings.Key.translationMode) private var translationMode = TranslationMode.onDemand
+    @AppStorage(AppSettings.Key.translationTrigger) private var translationTrigger = TranslationTrigger.autoOnPlay
 
     var body: some View {
         SettingsGroup {
+            SettingsRow("翻译方式", detail: "按需翻译跟随播放进度优先翻译附近片段并缓存复用；完整翻译一次性翻完。") {
+                Picker("翻译方式", selection: $translationMode) {
+                    ForEach(TranslationMode.allCases) { mode in Text(mode.label).tag(mode) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+            SettingsRowDivider()
+            SettingsRow("触发方式", detail: "自动开始仅在已配置 AI 供应商时静默生效；无字幕且未下载模型时仍会先确认。") {
+                Picker("触发方式", selection: $translationTrigger) {
+                    ForEach(TranslationTrigger.allCases) { trigger in Text(trigger.label).tag(trigger) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 230)
+            }
+            SettingsRowDivider()
             SettingsRow("目标语言") {
                 Text(Terminology.language).foregroundStyle(Color.textSecondary)
             }

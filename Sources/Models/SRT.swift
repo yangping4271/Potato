@@ -1,6 +1,6 @@
 import Foundation
 
-struct Cue: Identifiable, Sendable {
+struct Cue: Identifiable, Equatable, Sendable {
     let id: Int
     let start: Double
     let end: Double

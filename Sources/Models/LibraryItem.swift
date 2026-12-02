@@ -1,14 +1,11 @@
 import Foundation
 
-enum SubtitleState {
-    case none, original, bilingual
+enum SubtitleState: Equatable, Sendable {
+    case none, original, partial(done: Int, total: Int), bilingual
 
-    var label: String {
-        switch self {
-        case .none: "无字幕"
-        case .original: "原文"
-        case .bilingual: "双语"
-        }
+    var isPartial: Bool {
+        if case .partial = self { return true }
+        return false
     }
 }
 
@@ -32,6 +29,7 @@ struct LibraryItem: Identifiable, Hashable, Codable, Sendable {
     var sourceSRT: URL { file("source.srt") }
     var sourceEN: URL { file("source.en.srt") }
     var sourceZH: URL { file("source.zh.srt") }
+    var translationCacheURL: URL { file("translation-cache.json") }
 
     /// 播放用的原文：优先 source.en.srt，否则 source.srt。
     var originalURL: URL? { exists(sourceEN) ? sourceEN : (exists(sourceSRT) ? sourceSRT : nil) }
@@ -39,6 +37,10 @@ struct LibraryItem: Identifiable, Hashable, Codable, Sendable {
 
     var subtitleState: SubtitleState {
         guard originalURL != nil else { return .none }
-        return translationURL != nil ? .bilingual : .original
+        if translationURL != nil { return .bilingual }
+        if let p = TranslationCache.progress(at: translationCacheURL), p.done > 0, p.done < p.total {
+            return .partial(done: p.done, total: p.total)
+        }
+        return .original
     }
 }

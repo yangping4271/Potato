@@ -21,11 +21,31 @@ enum AppSettings {
         static let volume = "playerVolume"
         static let muted = "playerMuted"
         static let libraryViewMode = "libraryViewMode"
+        static let translationMode = "translationMode"
+        static let translationTrigger = "translationTrigger"
     }
 
     static let defaultLibraryRoot = NSHomeDirectory() + "/Movies/Potato"
     static let apiKeyAccount = "apiKey"
     static let defaultProxy = ""
+
+    static var translationMode: TranslationMode {
+        get {
+            UserDefaults.standard.string(forKey: Key.translationMode).flatMap(TranslationMode.init(rawValue:)) ?? .onDemand
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.translationMode)
+        }
+    }
+
+    static var translationTrigger: TranslationTrigger {
+        get {
+            UserDefaults.standard.string(forKey: Key.translationTrigger).flatMap(TranslationTrigger.init(rawValue:)) ?? .autoOnPlay
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.translationTrigger)
+        }
+    }
 
     private static func string(_ key: String, _ fallback: String) -> String {
         let v = UserDefaults.standard.string(forKey: key) ?? ""
@@ -73,6 +93,34 @@ func formatTime(_ seconds: Double) -> String {
     let s = Int(max(0, seconds.isFinite ? seconds : 0))
     let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60)
     return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+}
+
+enum TranslationMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case onDemand
+    case full
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .onDemand: "按需翻译"
+        case .full: "完整翻译"
+        }
+    }
+}
+
+enum TranslationTrigger: String, CaseIterable, Codable, Identifiable, Sendable {
+    case autoOnPlay
+    case manual
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .autoOnPlay: "播放时自动开始"
+        case .manual: "手动开始"
+        }
+    }
 }
 
 enum ProviderProtocol: Sendable { case openAIChat, anthropicMessages }

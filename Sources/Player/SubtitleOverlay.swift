@@ -11,7 +11,9 @@ struct SubtitleOverlay: View {
     private var store = SubtitleStyleStore()
 
     var body: some View {
-        SubtitleCaption(original: model.currentOriginal, translation: model.currentTranslation,
+        SubtitleCaption(original: model.currentOriginal,
+                        translation: model.currentTranslation,
+                        translationPlaceholder: model.isCurrentSegmentTranslating ? "正在翻译当前片段…" : nil,
                         mode: mode, appearance: store.appearance, translationOnTop: store.translationOnTop,
                         videoWidth: videoWidth, videoHeight: videoHeight)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -25,6 +27,7 @@ struct SubtitleOverlay: View {
 struct SubtitleCaption: View {
     let original: String?
     let translation: String?
+    var translationPlaceholder: String? = nil
     let mode: SubtitleMode
     let appearance: SubtitleAppearance
     let translationOnTop: Bool
@@ -36,14 +39,15 @@ struct SubtitleCaption: View {
     var body: some View {
         let original = (mode == .bilingual || mode == .original) ? self.original : nil
         let translation = (mode == .bilingual || mode == .translation) ? self.translation : nil
+        let placeholder = (mode == .bilingual || mode == .translation) && translation == nil ? translationPlaceholder : nil
         let box = appearance.background == .box
         VStack(spacing: 4) {
             if translationOnTop {
-                line(translation, .translation)
+                translationSlot(translation, placeholder: placeholder)
                 line(original, .original)
             } else {
                 line(original, .original)
-                line(translation, .translation)
+                translationSlot(translation, placeholder: placeholder)
             }
         }
         .multilineTextAlignment(.center)
@@ -52,7 +56,22 @@ struct SubtitleCaption: View {
         // 底框贴合文字宽度，换行上限仍为画面宽度的 84%
         .background(box ? Color.playerCanvas.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .frame(maxWidth: maxWidth)
-        .opacity(original == nil && translation == nil ? 0 : 1)
+        .opacity(original == nil && translation == nil && placeholder == nil ? 0 : 1)
+    }
+
+    @ViewBuilder
+    private func translationSlot(_ text: String?, placeholder: String?) -> some View {
+        if let text {
+            line(text, .translation)
+        } else if let placeholder {
+            let style = appearance[.translation]
+            let size = max(12, SubtitleLineStyle.scaled(style.size ?? 32, forHeight: videoHeight) * 0.62)
+            Text(placeholder)
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(style.color.color.opacity(0.65))
+                .padding(.horizontal, 8)
+                .modifier(SubtitleOutline(enabled: appearance.background == .outline))
+        }
     }
 
     @ViewBuilder

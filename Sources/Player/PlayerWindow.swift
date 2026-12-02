@@ -28,6 +28,7 @@ private struct WindowGrabber: NSViewRepresentable {
 struct PlayerWindow: View {
     let itemID: UUID
     @Environment(Library.self) private var library
+    @Environment(SubtitlePipeline.self) private var pipeline
     @Environment(LibraryNavigation.self) private var navigation
 
     /// 播放时窗口最小内容尺寸；资料库的 880×560 只在资料库界面生效
@@ -35,7 +36,7 @@ struct PlayerWindow: View {
 
     var body: some View {
         if let item = library.items.first(where: { $0.id == itemID }) {
-            PlayerContent(item: item)
+            PlayerContent(item: item, library: library, pipeline: pipeline)
         } else {
             ContentUnavailableView {
                 Label("找不到这个视频", systemImage: "film")
@@ -72,9 +73,9 @@ private struct PlayerContent: View {
     /// 控制栏相对默认位置（右侧、2/3 高度）的偏移，仅在本窗口生命周期内记住
     @State private var barOffset = CGSize.zero
 
-    init(item: LibraryItem) {
+    init(item: LibraryItem, library: Library, pipeline: SubtitlePipeline) {
         self.item = item
-        _model = State(initialValue: PlayerModel(item: item))
+        _model = State(initialValue: PlayerModel(item: item, library: library, pipeline: pipeline))
     }
 
     var body: some View {
@@ -387,12 +388,13 @@ private struct PlayerContent: View {
     }
 
     private func cycleMode() {
+        let canShowTranslation = !model.translation.isEmpty || model.isOnDemandFollowing
         var next = mode
         repeat {
             next = next.next
-            if next == .off || (next == .bilingual && !model.original.isEmpty && !model.translation.isEmpty)
+            if next == .off || (next == .bilingual && !model.original.isEmpty && canShowTranslation)
                 || (next == .original && !model.original.isEmpty)
-                || (next == .translation && !model.translation.isEmpty) { mode = next; return }
+                || (next == .translation && canShowTranslation) { mode = next; return }
         } while next != mode
     }
 

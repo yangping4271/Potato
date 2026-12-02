@@ -285,9 +285,10 @@ private struct MovieItemView: View {
             if !Task.isCancelled { metadata = loaded }
         }
         .contextMenu {
+            let state = library.state(of: item)
             Button("播放") { navigation.play(item.id) }
-            Button("生成双语字幕") { pipeline.request(item, .translate) }
-                .disabled(pipeline.isBusy(item.id) || library.state(of: item) == .bilingual)
+            Button(state.isPartial ? "补全双语字幕" : "生成双语字幕") { pipeline.request(item, .translate) }
+                .disabled(pipeline.isBusy(item.id) || state == .bilingual)
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.folder]) }
             Divider()
             Button("从资料库移除…", role: .destructive, action: onDelete)

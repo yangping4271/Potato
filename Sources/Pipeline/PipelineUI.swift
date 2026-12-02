@@ -58,6 +58,7 @@ struct SubtitleStatusChip: View {
             switch library.state(of: item) {
             case .none: return ("captions.bubble", "无字幕", .textSecondary, false)
             case .original: return ("captions.bubble", "仅原文", .textSecondary, false)
+            case .partial(let done, let total): return ("captions.bubble.fill", "双语 \(done)/\(total)", .info, false)
             case .bilingual: return ("checkmark.circle.fill", "双语字幕", .success, false)
             }
         }

@@ -10,7 +10,7 @@ Potato 是一款面向沉浸播放的 macOS 原生本地视频播放器，在本
 - **播放器**　单击资料库里的视频即在同一窗口播放。窗口按视频比例调整，可按住画面移动。鼠标移入时显示标题、关闭按钮和浮动控制条，移出后隐藏。控制条可单独拖动，倍速在齿轮菜单里调整。
 - **字幕**　可切换双语、仅原文、仅译文或关闭。自动换成两行时，按实际字宽平衡断行。在「设置 → 字幕样式」可分别选择两种语言的本机字体、字形、字号和自定义颜色，并实时预览背景、顺序和底距。
 - **本地识别**　使用 FluidAudio 和 NVIDIA Parakeet TDT 0.6B v2 识别英文语音。首次使用需下载约 450 MB 的模型，之后可离线识别。
-- **翻译**　支持 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter 和自定义 OpenAI 兼容服务。在「设置 → AI 供应商」配置服务后，可将英文字幕翻译为简体中文。在「设置 → 翻译」编辑全局术语表。
+- **翻译**　支持 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter 和自定义 OpenAI 兼容服务。提供**按需翻译**（默认，跟随播放进度优先翻译当前位置及前方约 75 秒片段，跳播时即时取消旧窗口在途请求并缓存复用已翻片段）和**完整翻译**两种方式，以及**播放时自动开始 / 手动开始**两种触发方式，均可在「设置 → 翻译」或播放设置菜单中随时切换；切回完整翻译会自动复用已缓存片段并补齐剩余部分。可在「设置 → 翻译」编辑全局术语表。
 - **外观**　资料库、设置和播放窗口统一使用浅色、深色或跟随系统。
 
 ## 快捷键
@@ -50,13 +50,19 @@ xcodegen
 xcodebuild -project Potato.xcodeproj -scheme Potato -configuration Release -derivedDataPath build build
 ```
 
+运行单元测试：
+
+```sh
+xcodebuild test -project Potato.xcodeproj -scheme Potato -derivedDataPath build -destination 'platform=macOS'
+```
+
 产物位于 `build/Build/Products/Release/Potato.app`。生成工程后，也可用 `open Potato.xcodeproj` 在 Xcode 中打开并构建。
 
 本地构建使用临时签名（ad-hoc）。如果首次打开时被 macOS 拦截，确认应用来自你信任的构建后，前往「系统设置 → 隐私与安全性」，点击该应用对应的「仍要打开」并确认。
 
 ## 数据位置
 
-- 资料库默认位于 `~/Movies/Potato`，可在「设置 → 通用」修改。
+- 资料库默认位于 `~/Movies/Potato`，可在「设置 → 通用」修改。按需翻译或未完成的增量缓存保存在各影片目录的 `translation-cache.json`，整片完成后自动合并为 `source.en.srt` / `source.zh.srt` 并清理。
 - 模型和全局术语表位于 `~/Library/Application Support/Potato` 下的 `Models/` 和 `terminology.txt`。
 - API Key 保存在 macOS 钥匙串。
 
@@ -76,7 +82,8 @@ xcodebuild -project Potato.xcodeproj -scheme Potato -configuration Release -deri
 | `Sources/Player/` | 视频播放、控制栏和字幕渲染 |
 | `Sources/Settings/` | 应用设置和 AI 供应商配置界面 |
 | `Sources/Support/` | 偏好设置、钥匙串、字幕样式和主题 |
-| `Sources/Translation/` | 字幕断句、时间戳对齐、翻译和供应商 API 客户端 |
+| `Sources/Translation/` | 确定性分批、增量缓存、按需/完整翻译调度、时间戳对齐与供应商客户端 |
+| `Tests/` | 分批规划、滑动窗口、跳播取消与缓存复用单元测试 |
 
 ## 致谢
 

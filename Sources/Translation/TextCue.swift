@@ -1,7 +1,7 @@
 import Foundation
 
 /// 毫秒精度的字幕条；翻译流程内部使用。
-struct TextCue: Sendable, Equatable {
+struct TextCue: Codable, Sendable, Equatable {
     var text: String
     var start: Int
     var end: Int
@@ -10,8 +10,11 @@ struct TextCue: Sendable, Equatable {
 enum SRTFile {
     /// 解析 SRT：多行文本合并为一行，丢弃纯标点条目，按开始时间稳定排序。
     static func load(_ url: URL) throws -> [TextCue] {
-        let raw = try String(contentsOf: url, encoding: .utf8)
-        return SRT.parse(raw)
+        parse(try String(contentsOf: url, encoding: .utf8))
+    }
+
+    static func parse(_ raw: String) -> [TextCue] {
+        SRT.parse(raw)
             .map { TextCue(text: $0.text.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces),
                            start: Int(($0.start * 1000).rounded()), end: Int(($0.end * 1000).rounded())) }
             .filter { !isPurePunctuation($0.text) }
