@@ -13,6 +13,16 @@ actor OnDemandTranslationSession {
         case failed(message: String, isFatal: Bool, inFlight: [Int])
     }
 
+    /// 增强翻译：全片简报 + 邻批只读原文 + 降温；nil 为默认模式。
+    struct Enhancement: Sendable {
+        var briefURL: URL
+        var title: String
+    }
+
+    private enum BriefState { case idle, pending, done }
+    /// 简报未就绪时，开播前不足此时长的批次直接发，其余等简报完成。
+    static let briefDeferMs = 30_000
+
     struct Outputs: Sendable {
         var cacheURL: URL
         var outputEN: URL
@@ -26,7 +36,9 @@ actor OnDemandTranslationSession {
 
     let plan: TranslationPlan
     private let client: any LLMChatClient
-    private let batchTranslator: BatchTranslator
+    private let terminology: Terminology
+    private let context: String
+    private let enhancement: Enhancement?
     private let outputs: Outputs?
     private let lookaheadMs: Int
     private let maxWindowBatches: Int
@@ -41,11 +53,16 @@ actor OnDemandTranslationSession {
     private var lastPrimaryIndex: Int?
     private var fatalMessage: String?
     private var disposed = false
+    private var brief: TranslationBrief?
+    private var briefState = BriefState.done
+    private var briefTask: Task<Void, Never>?
+    private var lastPlaybackMs = 0
 
     init(plan: TranslationPlan,
          client: any LLMChatClient,
          terminology: Terminology,
          context: String,
+         enhancement: Enhancement? = nil,
          initialCompleted: [Int: CachedBatch] = [:],
          outputs: Outputs? = nil,
          lookaheadMs: Int = TranslationPlanner.defaultLookaheadMs,
@@ -54,7 +71,13 @@ actor OnDemandTranslationSession {
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.plan = plan
         self.client = client
-        self.batchTranslator = BatchTranslator(llm: client, terminology: terminology, context: context)
+        self.terminology = terminology
+        self.context = context
+        self.enhancement = enhancement
+        if let enhancement {
+            brief = TranslationBrief.load(enhancement.briefURL, fingerprint: plan.sourceFingerprint)
+            briefState = brief == nil ? .idle : .done
+        }
         self.outputs = outputs
         self.lookaheadMs = lookaheadMs
         self.maxWindowBatches = maxWindowBatches
@@ -74,6 +97,7 @@ actor OnDemandTranslationSession {
     /// 同步播放时间（毫秒）：取消离开新窗口的在途批次，优先启动窗口内缺失批次。
     func ensurePlaybackTime(ms: Int, isSeek: Bool = false) {
         guard !disposed, fatalMessage == nil else { return }
+        lastPlaybackMs = ms
 
         let window = TranslationPlanner.selectWindow(
             batches: plan.batches,
@@ -102,15 +126,9 @@ actor OnDemandTranslationSession {
         let toLaunch = window.windowIndices.filter { idx in
             guard completed[idx] == nil, inFlight[idx] == nil else { return false }
             if let until = failedCooldownUntil[idx], until > now { return false }
+            if briefState != .done, idx != window.primaryIndex,
+               plan.batches[idx].startMs - ms >= Self.briefDeferMs { return false }
             return true
-        }
-
-        guard !toLaunch.isEmpty else {
-            if cancelledAny || primaryChanged {
-                onEvent(.windowUpdated(done: completed.count, total: plan.totalBatches,
-                                       inFlight: inFlight.keys.sorted(), primary: window.primaryIndex))
-            }
-            return
         }
 
         // 按窗口顺序启动（primaryIndex 排在首位，确保在低并发下最先拿到槽位）。
@@ -123,9 +141,40 @@ actor OnDemandTranslationSession {
             }
             inFlight[batchIndex] = InFlightEntry(token: token, task: task)
         }
+        if briefState == .idle, !isComplete { startBrief() }
 
-        onEvent(.windowUpdated(done: completed.count, total: plan.totalBatches,
-                               inFlight: inFlight.keys.sorted(), primary: window.primaryIndex))
+        if !toLaunch.isEmpty || cancelledAny || primaryChanged {
+            onEvent(.windowUpdated(done: completed.count, total: plan.totalBatches,
+                                   inFlight: inFlight.keys.sorted(), primary: window.primaryIndex))
+        }
+    }
+
+    /// 简报失败一律静默降级为仅邻批上下文（鉴权类致命错误由同一客户端的批次请求上报）。
+    private func startBrief() {
+        guard let enhancement else { return }
+        briefState = .pending
+        briefTask = Task { [weak self, plan, client] in
+            let result = try? await TranslationBrief.generate(plan: plan, title: enhancement.title, client: client)
+            await self?.finishBrief(result)
+        }
+    }
+
+    private func finishBrief(_ result: TranslationBrief?) {
+        guard !disposed else { return }
+        briefState = .done
+        if let result, let enhancement {
+            brief = result
+            try? result.save(to: enhancement.briefURL)
+        }
+        ensurePlaybackTime(ms: lastPlaybackMs)
+    }
+
+    private func translator(for index: Int) -> BatchTranslator {
+        guard enhancement != nil else { return BatchTranslator(llm: client, terminology: terminology, context: context) }
+        let summary = brief?.summary ?? ""
+        let reference = [summary.isEmpty ? "" : "Video summary:\n\(summary)", context].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return BatchTranslator(llm: client, terminology: terminology.withAutoTerms(brief?.entries ?? []), context: reference,
+                               temperature: 0.3, neighbors: TranslationPlanner.neighborContext(batches: plan.batches, index: index))
     }
 
     /// 手动重试当前播放位置（清除致命错误或单批冷却）。
@@ -140,6 +189,7 @@ actor OnDemandTranslationSession {
     func dispose() {
         guard !disposed else { return }
         disposed = true
+        briefTask?.cancel()
         for entry in inFlight.values {
             entry.task.cancel()
         }
@@ -151,7 +201,7 @@ actor OnDemandTranslationSession {
             let result = try await Translator.executeBatch(
                 batch,
                 client: client,
-                batchTranslator: batchTranslator
+                batchTranslator: translator(for: batch.index)
             )
             guard !Task.isCancelled, !disposed, inFlight[batch.index]?.token == token else { return }
             inFlight.removeValue(forKey: batch.index)

@@ -91,7 +91,7 @@ final class SubtitlePipeline {
         try Task.checkCancellation()
         try Data(contentsOf: tmp).write(to: item.sourceSRT, options: .atomic)
         // 原文替换成功后，旧译文、断句结果与按需翻译缓存一并失效。
-        for subtitle in [item.sourceEN, item.sourceZH, item.translationCacheURL] {
+        for subtitle in [item.sourceEN, item.sourceZH, item.translationCacheURL, item.translationBriefURL] {
             try? fm.removeItem(at: subtitle)
         }
     }

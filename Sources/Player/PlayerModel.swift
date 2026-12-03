@@ -224,6 +224,8 @@ final class PlayerModel {
             client: client,
             terminology: .load(local: item.folder.appending(path: "terminology.txt")),
             context: Translator.context(title: item.title, dir: item.folder),
+            enhancement: AppSettings.enhancedTranslation
+                ? .init(briefURL: item.translationBriefURL, title: item.title) : nil,
             initialCompleted: completedBatches,
             outputs: outputs
         ) { [weak self] event in
@@ -274,7 +276,7 @@ final class PlayerModel {
         disposeSession()
         lastOnDemandError = nil
         let fm = FileManager.default
-        for url in [item.sourceEN, item.sourceZH, item.translationCacheURL] {
+        for url in [item.sourceEN, item.sourceZH, item.translationCacheURL, item.translationBriefURL] {
             try? fm.removeItem(at: url)
         }
         completedBatches = [:]

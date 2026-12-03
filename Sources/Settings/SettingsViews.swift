@@ -340,6 +340,7 @@ final class TerminologyDocument {
 private struct TranslationSettings: View {
     @Bindable private var doc = TerminologyDocument.shared
     @AppStorage(AppSettings.Key.translationTrigger) private var translationTrigger = TranslationTrigger.autoOnPlay
+    @AppStorage(AppSettings.Key.enhancedTranslation) private var enhancedTranslation = false
 
     var body: some View {
         SettingsGroup {
@@ -350,6 +351,12 @@ private struct TranslationSettings: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 230)
+            }
+            SettingsRowDivider()
+            SettingsRow("增强翻译上下文", detail: "先分析全片主题与人名术语，并为每段附上前后台词，提升译名与指代一致性。首次分析会把全片字幕发给 AI 供应商，输入用量约增加四成。下次开始翻译时生效，已译字幕保留。") {
+                Toggle("增强翻译上下文", isOn: $enhancedTranslation)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
             }
             SettingsRowDivider()
             SettingsRow("目标语言") {

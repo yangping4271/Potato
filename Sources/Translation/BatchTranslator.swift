@@ -15,6 +15,19 @@ struct BatchTranslator: Sendable {
     let llm: any LLMChatClient
     let terminology: Terminology
     let context: String
+    /// 增强模式降温至 0.3；批量、重试与单条降级共用。
+    var temperature = 0.7
+    /// 增强模式的邻批只读原文；为空时提示词与默认模式一致。
+    var neighbors: (before: String, after: String) = ("", "")
+
+    private var hasNeighbors: Bool { !neighbors.before.isEmpty || !neighbors.after.isEmpty }
+
+    private func withNeighbors(_ subtitles: String) -> String {
+        guard hasNeighbors else { return subtitles }
+        let before = neighbors.before.isEmpty ? "" : "<context_before>\(neighbors.before)</context_before>\n"
+        let after = neighbors.after.isEmpty ? "" : "\n<context_after>\(neighbors.after)</context_after>"
+        return before + subtitles + after
+    }
 
     /// 某次 API 调用彻底失败时，error 非 nil，剩余失败项保留原文、译文为空。
     func run(_ texts: [String]) async throws -> (items: [TranslationItem], error: String?, isFatal: Bool) {
@@ -58,15 +71,16 @@ struct BatchTranslator: Sendable {
 
     private func request(_ pairs: [(id: Int, text: String)]) async throws -> [TranslationItem] {
         let source = pairs.map { "\"\($0.id)\": \(Self.jsonString($0.text))" }.joined(separator: ", ")
-        var user = "<subtitles>{\(source)}</subtitles>"
+        var user = withNeighbors("<subtitles>{\(source)}</subtitles>")
         if !context.isEmpty { user += "\n\n<reference>\n\(context)\n</reference>" }
         let system = Prompts.translate
             .replacingOccurrences(of: "{target_language}", with: Terminology.language)
             .replacingOccurrences(of: "{terminology}", with: terminology.prompt(for: pairs.map(\.text).joined(separator: "\n")))
+            + (hasNeighbors ? Prompts.neighborRule : "")
 
         let parsed: [String: Parsed]
         do {
-            let (content, finish) = try await llm.chat([("system", system), ("user", user)], temperature: 0.7, format: llm.translationFormat)
+            let (content, finish) = try await llm.chat([("system", system), ("user", user)], temperature: temperature, format: llm.translationFormat)
             if finish == "length" { throw LLMError.truncated }
             parsed = Self.parse(content)
         } catch LLMError.emptyContent {
@@ -97,11 +111,12 @@ struct BatchTranslator: Sendable {
         let system = Prompts.single
             .replacingOccurrences(of: "{target_language}", with: Terminology.language)
             .replacingOccurrences(of: "{terminology}", with: terminology.prompt(for: text))
-        let user = "<subtitles>\(text)</subtitles>" + (context.isEmpty ? "" : "\n<reference>\(context)</reference>")
+            + (hasNeighbors ? Prompts.neighborRule : "")
+        let user = withNeighbors("<subtitles>\(text)</subtitles>") + (context.isEmpty ? "" : "\n<reference>\(context)</reference>")
         for _ in 0..<2 {
             if Task.isCancelled { return nil }
             do {
-                let (content, finish) = try await llm.chat([("system", system), ("user", user)], temperature: 0.7)
+                let (content, finish) = try await llm.chat([("system", system), ("user", user)], temperature: temperature)
                 if finish == "length" { continue }
                 return TranslationItem(id: id, original: text, optimized: text,
                                        translation: content.trimmingCharacters(in: .whitespacesAndNewlines), discarded: false)

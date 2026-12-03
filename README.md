@@ -14,7 +14,7 @@ Potato 是一款面向沉浸播放的 macOS 原生本地视频播放器，在本
 
 ![资料库与本地离线识别](docs/assets/feature-library-asr.png)
 
-- **翻译**　支持 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter 和自定义 OpenAI 兼容服务（在「设置 → AI 供应商」配置）。采用**按播放进度按需翻译**：有标点源直通整句单次模型翻译，长句在句内按自然停顿同步拆分中英双语屏并向静音微延，跳播时即时取消旧窗口在途请求并持久化缓存复用。可在「设置 → 翻译」或播放设置菜单切换**播放时自动开始 / 手动开始**，并编辑全局术语表。
+- **翻译**　支持 OpenAI、Anthropic、Google Gemini、DeepSeek、OpenRouter 和自定义 OpenAI 兼容服务（在「设置 → AI 供应商」配置）。采用**按播放进度按需翻译**：有标点源直通整句单次模型翻译，长句在句内按自然停顿同步拆分中英双语屏并向静音微延，跳播时即时取消旧窗口在途请求并持久化缓存复用。可在「设置 → 翻译」或播放设置菜单切换**播放时自动开始 / 手动开始**，并编辑全局术语表。可选开启**增强翻译上下文**（默认关闭）：先对全片做一次主题与人名术语分析，并为每段附上前后原文，提升译名与指代一致性，输入用量约增加四成。
 
 ![多 AI 供应商与按需翻译](docs/assets/feature-translation.png)
 
@@ -72,7 +72,7 @@ xcodebuild test -project Potato.xcodeproj -scheme Potato -derivedDataPath build 
 
 ## 数据位置
 
-- 资料库默认位于 `~/Movies/Potato`，可在「设置 → 通用」修改。按需翻译增量缓存保存在各影片目录的 `translation-cache.json`，全片看完后自动合并为 `source.en.srt` / `source.zh.srt` 并清理。
+- 资料库默认位于 `~/Movies/Potato`，可在「设置 → 通用」修改。按需翻译增量缓存保存在各影片目录的 `translation-cache.json`，全片看完后自动合并为 `source.en.srt` / `source.zh.srt` 并清理。开启增强翻译时，全片分析结果保存在同目录 `translation-brief.json`。
 - 模型和全局术语表位于 `~/Library/Application Support/Potato` 下的 `Models/` 和 `terminology.txt`。
 - API Key 保存在 macOS 钥匙串。
 

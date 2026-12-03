@@ -25,6 +25,7 @@ struct LibraryItem: Identifiable, Hashable, Codable, Sendable {
     var sourceEN: URL { file("source.en.srt") }
     var sourceZH: URL { file("source.zh.srt") }
     var translationCacheURL: URL { file("translation-cache.json") }
+    var translationBriefURL: URL { file("translation-brief.json") }
 
     /// 播放用的原文：优先 source.en.srt，否则 source.srt。
     var originalURL: URL? { exists(sourceEN) ? sourceEN : (exists(sourceSRT) ? sourceSRT : nil) }

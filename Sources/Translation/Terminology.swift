@@ -33,6 +33,14 @@ struct Terminology: Sendable {
         return t
     }
 
+    /// 以自动术语为底，再由现有（全局 + 影片）条目覆盖。
+    func withAutoTerms(_ auto: [Entry]) -> Terminology {
+        var t = Terminology()
+        t.merge(auto)
+        t.merge(entries)
+        return t
+    }
+
     private mutating func merge(_ other: [Entry]) {
         for e in other {
             if let i = entries.firstIndex(where: { $0.term == e.term }) { entries[i] = e } else { entries.append(e) }

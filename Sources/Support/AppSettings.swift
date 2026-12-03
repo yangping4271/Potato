@@ -22,6 +22,7 @@ enum AppSettings {
         static let muted = "playerMuted"
         static let libraryViewMode = "libraryViewMode"
         static let translationTrigger = "translationTrigger"
+        static let enhancedTranslation = "enhancedTranslation"
     }
 
     static let defaultLibraryRoot = NSHomeDirectory() + "/Movies/Potato"
@@ -36,6 +37,9 @@ enum AppSettings {
             UserDefaults.standard.set(newValue.rawValue, forKey: Key.translationTrigger)
         }
     }
+
+    /// 增强翻译上下文（全片简报 + 邻批原文），默认关闭。
+    static var enhancedTranslation: Bool { UserDefaults.standard.bool(forKey: Key.enhancedTranslation) }
 
     private static func string(_ key: String, _ fallback: String) -> String {
         let v = UserDefaults.standard.string(forKey: key) ?? ""

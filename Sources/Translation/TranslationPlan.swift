@@ -166,6 +166,24 @@ enum TranslationPlanner {
         return (en, zh, untranslated)
     }
 
+    /// 增强模式的邻批只读原文：前批末尾、后批开头各 ≤maxWords 词，优先取贴近批界的完整句；
+    /// 紧邻句本身超长时截取靠近批界的 maxWords 词。
+    static func neighborContext(batches: [PreparedBatch], index: Int, maxWords: Int = 30) -> (before: String, after: String) {
+        func edge(_ words: [TextCue], fromEnd: Bool) -> String {
+            let ranges = SegmentationRules.presplit(words.map(\.text))
+            var kept = 0
+            for r in (fromEnd ? ranges.reversed() : ranges) {
+                guard kept + r.count <= maxWords else { break }
+                kept += r.count
+            }
+            let n = min(words.count, kept > 0 ? kept : maxWords)
+            return (fromEnd ? words.suffix(n) : words.prefix(n)).map(\.text).joined(separator: " ")
+        }
+        let before = index > 0 ? edge(batches[index - 1].words, fromEnd: true) : ""
+        let after = index + 1 < batches.count ? edge(batches[index + 1].words, fromEnd: false) : ""
+        return (before, after)
+    }
+
     private static func batchIndex(forMidMs mid: Int, spans: [(start: Int, end: Int)]) -> Int {
         if let idx = spans.firstIndex(where: { mid <= $0.end }) { return idx }
         return max(0, spans.count - 1)

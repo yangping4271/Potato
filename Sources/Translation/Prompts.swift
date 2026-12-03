@@ -113,4 +113,26 @@ You are a professional {target_language} translator.
 Translate the following text into {target_language}. Return only the translation without explanation.
 
 """
+
+    /// 增强模式：附带邻批原文时追加到 system prompt 末尾。
+    static let neighborRule = """
+
+## Neighboring Context
+- <context_before> and <context_after> contain neighboring source text for understanding references only.
+- Never translate them, never copy their content into any output, and translate only the content inside <subtitles>.
+"""
+
+    /// 增强模式：全片简报（摘要 + 易漂移术语）。
+    static let brief = """
+You analyze a speech-recognition transcript of one video before it is translated into {target_language} in many small, independent pages.
+
+Return only a JSON object:
+{"summary":"...","terms":[{"source":"...","target":"...","aliases":["..."]}]}
+
+- summary: at most 120 {target_language} characters describing the topic, speakers and tone, to guide consistent translation style.
+- terms: at most 40 entries that are likely to be translated inconsistently across pages: names of people, products, companies, projects, and recurring domain terms. Skip common words.
+- source: the correct original spelling as used in the video. target: the established {target_language} rendering; use the source itself when it should stay untranslated (most product and brand names).
+- aliases: only obvious misrecognized spellings of that term that actually appear in the transcript; omit otherwise.
+- Use the title and the whole transcript to infer correct spellings. Do not invent terms that are not in the transcript.
+"""
 }
